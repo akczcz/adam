@@ -269,7 +269,7 @@ jobs:
           case "${{ inputs.action }}" in status|live-sync) ;; *) exit 0;; esac
           kubectl -n platform-data exec -i deploy/zakazka -c app -- python3 - <<'PY' 2>&1 | sed 's/^/ostrá tajemství: /' | tee -a "$GITHUB_STEP_SUMMARY"
           import json, urllib.request
-          for p in ("model", "github"):
+          for p in ("model", "github", "github?tenant=demo"):   # P4-12a: PAT musí platit i pro repozitář tenanta demo (tenants.yaml github_repo)
               try:
                   j = json.load(urllib.request.urlopen("http://127.0.0.1:8010/_live/" + p, timeout=90))
                   print(p, "ok=%s status=%s wired=%s" % (j.get("ok"), j.get("status"), j.get("wired")), "" if j.get("ok") else "(ostrý běh neprojde – hodnota v Key Vaultu je výchozí nebo ESO ještě nesynchronizovalo)")
