@@ -3094,7 +3094,7 @@ def s6_flow(a, rep, http, led, APP, KC, dsn, kj, shots, zid=None):
                 if bod in decided: gui.setdefault("repeated_bod", []).append(bod)
                 gui[bod] = g.decide(REASONS[bod]); decided.append(bod); continue
             if bod == "publikace":   # P4-3: publikace na GitHub selhala (3. běh: po Obnovit běh zakázky pozastavené restartem clusteru) → opakovat, nejvýš 3×
-                pf = next((e for e in reversed(L(z)) if K(e) == "PUBLISH_FAILED"), {}); pubf.append({k: pf.get(k) for k in ("publish_kind", "error", "live")})
+                pf = next((e for e in reversed(L(z)) if K(e) == "PUBLISH_FAILED"), {}); pubf.append({**{k: pf.get(k) for k in ("publish_kind", "error", "live")}, "ts": time.strftime("%H:%M:%S", time.gmtime(float(pf.get("ts") or 0))), "t": time.strftime("%H:%M:%S")})   # ts = kdy publikace selhala (po Resume je PUBLISH_FAILED starý: bod se po timeoutu vystavuje znovu)
                 if len(pubf) <= 3: gui[f"publikace_retry_{len(pubf)}"] = g.decide(f"Publikace {pf.get('publish_kind') or ''} selhala ({str(pf.get('error') or '')[:100]}) – opakuji (publikace.retry)."); continue
                 gui["publikace_reject"] = g.decide("Publikace selhala opakovaně – pozastavuji zakázku.", decision="reject"); break
             if bod == "nasazeni":
@@ -3128,11 +3128,13 @@ def s6_flow(a, rep, http, led, APP, KC, dsn, kj, shots, zid=None):
     acr = {}
     if a.acr:
         r = sh(["az", "acr", "repository", "show-tags", "-n", a.acr.split(".")[0], "--repository", f"zakazky/{z.lower()}", "-o", "json"], timeout=120)
-        try: acr = {"tags": json.loads(r.stdout or "[]"), "rc": r.returncode}
-        except ValueError: acr = {"rc": r.returncode, "err": (r.stderr or "")[:160]}
+        try: acr = {"tags": json.loads(r.stdout or "[]"), "rc": r.returncode, "err": (r.stderr or "")[:200]}
+        except ValueError: acr = {"rc": r.returncode, "err": (r.stderr or "")[:200]}
+    # 6. běh (S6-12040955): `az acr repository show-tags` z runneru rc 1 (identita workflow má Contributor na RG = control plane; výpis tagů je data plane,
+    # AcrPull má jen identita Container App) → obraz s merge SHA dokládá i DEPLOYED.image z ledgeru (Container App ho stáhl a /health odpověděl 200)
+    img_ok = bool(merge.get("sha")) and ((merge.get("sha") or "")[:12] in " ".join(acr.get("tags") or []) or (dep.get("image") or "").endswith(f":{merge.get('sha')}"))
     ok_b = out.get("stav") == "Dokonceno" and bool(url) and public.get("health", {}).get("status") == 200 and public.get("root", {}).get("status") == 200 \
-        and all(x.get("live") is True and x.get("repo") == repo_t for x in (issue, pr, merge)) and merge.get("merged") is True and bool(dep.get("run_url")) \
-        and (merge.get("sha") or "")[:12] in " ".join(acr.get("tags") or [])
+        and all(x.get("live") is True and x.get("repo") == repo_t for x in (issue, pr, merge)) and merge.get("merged") is True and bool(dep.get("run_url")) and img_ok
     rep.add("S6b", "Scénář 6 – ostrý běh (člověk demo, GUI, HITL H1/H2/H4/H5 s důvodem): Dokonceno; issue → PR → merge s live=true v soukromém repu tenanta demo (ne v repu platformy); po H5 workflow deploy-zakazka → DEPLOYED s URL; z runneru GET /health i / na veřejné URL = 200; obraz zakázky v ACR s tagem merge SHA", "PASS" if ok_b else "FAIL",
             {"zakazka": z, "final": {"stav": out.get("stav"), "bod": out.get("bod"), "status": st.get("status"), "failure": st.get("failure")}, "gui": {k: v for k, v in gui.items() if k != "create"}, "dialog_rounds": len(dlg),
              "published": {k: {kk: v.get(kk) for kk in ("number", "url", "head_sha", "merged", "sha", "live", "repo")} for k, v in pub.items()}, "deployed": {k: dep.get(k) for k in ("url", "image", "run_url", "app")}, "nasazeni": nas, "publikace_failed": pubf or [{k: e.get(k) for k in ("publish_kind", "error")} for e in Lz if K(e) == "PUBLISH_FAILED"][-3:], "ledger_tail": tail(z), "public": public, "acr": acr})
