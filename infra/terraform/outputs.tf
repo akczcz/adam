@@ -7,5 +7,7 @@ output "kubeconfig_cmd" { value = "az aks get-credentials -g ${var.resource_grou
 output "key_vault_name" { value = azurerm_key_vault.kv.name }
 output "openbao_client_id" { value = azurerm_user_assigned_identity.openbao.client_id }
 output "eso_client_id" { value = azurerm_user_assigned_identity.eso.client_id }
-output "aca_environment_name" { value = azurerm_container_app_environment.zakazky.name }           # P4-12b: prostředí Container Apps pro nasazené zakázky
-output "aca_deploy_identity_id" { value = azurerm_user_assigned_identity.zakazky_deploy.id }     # P4-12b: identita Container App (AcrPull) – workflow deploy-zakazka
+# P4-12b: prostředí Container Apps pro nasazené zakázky
+output "aca_environment_name" { value = azurerm_container_app_environment.zakazky.name }
+# P4-12b: identita Container App (AcrPull) – workflow deploy-zakazka
+output "aca_deploy_identity_id" { value = azurerm_user_assigned_identity.zakazky_deploy.id }
