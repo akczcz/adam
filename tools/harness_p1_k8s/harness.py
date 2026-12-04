@@ -1945,7 +1945,7 @@ def _kc_login(http, KC, u, p, client="platform-gui", realm="p0"):
 
 def rotate_humans(a, http, KC, kv_name, secret):
     """P4-7 R1a: nová verze hesel lidí v Key Vaultu → ESO force-sync → harness načte Secret → admin API nastaví hesla (kc_humans_sync) → nové 200, staré bez tokenu."""
-    USERS = ["adam", "bea", "platform-admin", "probe"]; t0 = time.time()
+    USERS = ["adam", "bea", "platform-admin", "probe", "demo"]; t0 = time.time()   # P4-12a: + demo (tenant demo)
     old = {u: hpw(u) for u in USERS}
     new = {u: kv_rotate(kv_name, f"kc-user-{u}-password", "heslo člověka harnessu v realmu p0 – rotace (operátor = harness R1a)") for u in USERS}
     sync = eso_force_sync(a, {"keycloak-humans": [("keycloak-humans", "P0_HUMAN_PASSWORDS", v) for v in new.values() if v]})
@@ -2162,7 +2162,7 @@ def q1_checks(a, rep, http, KC, secret, kv_name, rendered, kc_migr, humans):
     Terraform random_password → Key Vault kc-user-<jméno>-password → ESO Secret keycloak-humans (KC_HUMAN_PW_* pro placeholdery ${…} Keycloak
     importu, P0_HUMAN_PASSWORDS pro harness) → běžící realm otočí harness jako operátor (kc_humans_sync). Hodnoty se nelogují, jen shody a kódy."""
     import yaml as _y
-    USERS = {"adam": "KC_HUMAN_PW_ADAM", "bea": "KC_HUMAN_PW_BEA", "platform-admin": "KC_HUMAN_PW_PLATFORM_ADMIN", "probe": "KC_HUMAN_PW_PROBE"}
+    USERS = {"adam": "KC_HUMAN_PW_ADAM", "bea": "KC_HUMAN_PW_BEA", "platform-admin": "KC_HUMAN_PW_PLATFORM_ADMIN", "probe": "KC_HUMAN_PW_PROBE", "demo": "KC_HUMAN_PW_DEMO"}   # P4-12a: + demo
     cm = next((d for d in rendered if d.get("kind") == "ConfigMap" and d["metadata"]["name"] == "keycloak-realm"), {})
     realm = json.loads((cm.get("data") or {}).get("realm-p0.json") or "{}")
     creds = {u["username"]: [c.get("value") for c in u.get("credentials", [])] for u in realm.get("users", []) if not u.get("serviceAccountClientId")}
@@ -2773,6 +2773,111 @@ def v2_flow(a, rep, http, led, APP, tag):
     rep.add("V2c", "V2: čas", "INFO", {"wall_s": v2d["wall_s"], "roles_runs": len(hv) + len(hr) + 1})
 
 
+def n4_flow(a, rep, http, led, APP, GHS, dsn, tag):
+    """P4-12 (2026-12-04): repozitář per tenant (N5a–c) a nasazení zakázky do Azure po H5 (N4a–c) nad mock GitHubem (dispatches, runs, komentáře).
+    Zakázka tenanta `demo` (tenants.yaml github_repo = soukromé repo zákazníka) s markerem [TEST-DEPLOY] (mock Vývojář zapíše NOTES.md, app.py
+    a Dockerfile): dialog → H1 → H2 → úkol → PR (repo tenanta) → H4 (merge) → H5 → deploy-executor (workflow_dispatch deploy-zakazka.yml v repu
+    platformy) → deploy_status (běh success, DEPLOYED url=… z komentáře issue) → Dokonceno s deploy_url. Druhá zakázka s FAILDEPLOY v id: mock
+    první dispatch selže → bod `nasazeni` → schválení (deploy.retry) → druhý dispatch → Dokonceno."""
+    import psycopg
+    t_n = time.time(); REPO_DEMO = "akczcz/demo-ai-inventura"; REPO_PLAT = "akczcz/adam"
+    def K(e): return e.get("event") if e.get("kind") == "NOTIFY" else e.get("kind")
+    cache = {}
+    def L(z_):
+        try:
+            r = http("GET", f"{APP}/_debug/ledger", params={"zakazka": z_}, timeout=60)
+            if r.status_code == 200: cache[z_] = r.json()
+        except Exception: pass
+        return [e for e in cache.get(z_, []) if e.get("zakazka") == z_]
+    def wait_led(z_, pred, timeout):
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            e = next((e for e in L(z_) if pred(e)), None)
+            if e: return e
+            time.sleep(3)
+    def J(r): return r.json() if r.status_code == 200 else {"http": r.status_code, "text": r.text[:160]}
+    def status(z_): return J(http("GET", f"{APP}/zakazky/{z_}", timeout=15))
+    def approve(z_, bod, hh): return J(http("POST", f"{APP}/zakazky/{z_}/approve/{bod}", json={"by": "demo", "by_kind": "human", "artifact_hash": hh, "exp_s": 86400, "reason": f"N4 měření: schválení {bod} tenantem demo"}, timeout=15))
+    def db(sql, args=None):
+        try:
+            with psycopg.connect(dsn("org"), autocommit=True, connect_timeout=10) as c: return c.execute(sql, args or None).fetchall()
+        except Exception as e: return [("error", f"{type(e).__name__}: {str(e)[:120]}")]
+    def run(z_, out):
+        """Zakázka tenanta demo až po konec (nebo bod nasazeni); vrací záznam HITL_WAIT posledního bodu."""
+        http("POST", f"{APP}/zakazky", json={"id": z_, "poptavka": f"[TEST-DEPLOY] Zakázka {z_}: minimální webová aplikace (app.py, /health na portu 8080) s Dockerfile v zakazky/{z_}/, po schválení nasadit do Azure.", "tenant": "demo", "klasifikace": KLAS_NO, "budget_usd": 2, "hitl_timeout_s": 1800, "deploy_poll_s": 3, "deploy_timeout_s": 90}, timeout=15)
+        w = {}
+        for _ in range(3):
+            w = wait_led(z_, lambda e: (K(e) == "HITL_WAIT" and e.get("bod") == "H1") or (K(e) == "DIALOG_WAIT" and not any(K(x) == "DIALOG_ANSWER" and x.get("round") == e.get("round") for x in L(z_))), 900) or {}
+            if K(w) != "DIALOG_WAIT": break
+            http("POST", f"{APP}/zakazky/{z_}/dialog", json={"by": "demo", "answer": "Stačí minimální aplikace s /health a Dockerfile; rozpočet i termín výchozí."}, timeout=15)
+        out["h1"] = bool(w) and K(w) == "HITL_WAIT"
+        if out["h1"]: approve(z_, "H1", w.get("artifact_hash"))
+        for bod, tmo in (("H2", 900), ("H4", 1800), ("H5", 900)):
+            w = wait_led(z_, lambda e, b=bod: K(e) == "HITL_WAIT" and e.get("bod") == b, tmo) or {}
+            out[bod.lower()] = bool(w)
+            if not w: return w
+            approve(z_, bod, w.get("artifact_hash"))
+        return wait_led(z_, lambda e: (K(e) == "HITL_WAIT" and e.get("bod") == "nasazeni") or K(e) in ("DEPLOYED", "DEPLOY_SKIPPED") or (e.get("kind") == "REGISTRY_ZAKAZKA" and e.get("status") in ("Dokonceno", "Zamitnuto")), 600) or {}
+    # --- zakázka 1: nasazení projde ---
+    z1 = f"{tag}-n4"; d1 = {}
+    run(z1, d1)
+    st1 = None
+    for _ in range(60):
+        st1 = status(z1)
+        if st1.get("status") in ("COMPLETED", "FAILED", "TERMINATED"): break
+        time.sleep(3)
+    e1 = L(z1); out1 = (st1 or {}).get("output") or {}
+    gh = J(http("GET", GHS, timeout=30))
+    issues = [i for i in (gh.get("issues") or {}).values() if z1 in str(i.get("title", ""))]; pulls = [p_ for p_ in (gh.get("pulls") or {}).values() if z1 in str(p_.get("title", ""))]
+    pubs = [e for e in e1 if e.get("kind") == "PUBLISHED"]
+    d1.update({"status": (st1 or {}).get("status"), "stav": out1.get("stav"), "deploy_url": out1.get("deploy_url"), "deploy_run": out1.get("deploy_run"),
+               "issues_repo": sorted({i.get("repo") for i in issues}), "pulls_repo": sorted({p_.get("repo") for p_ in pulls}), "published": [(e.get("publish_kind"), e.get("repo")) for e in pubs]})
+    ok_5a = d1.get("h1") and d1.get("h5") and d1["issues_repo"] == [REPO_DEMO] and d1["pulls_repo"] == [REPO_DEMO] and all(r_ == REPO_DEMO for k_, r_ in d1["published"] if k_ in ("issue", "pull_request", "merge")) and any(k_ == "deploy" and r_ == REPO_PLAT for k_, r_ in d1["published"])
+    rep.add("N5a", "Repozitář per tenant (P4-12a): zakázka tenanta demo (tenants.yaml github_repo = soukromé repo zákazníka) publikuje issue, PR i merge do repozitáře tenanta, ne do repa platformy (mock GitHub eviduje repo u issue/PR; ledger PUBLISHED nese repo); workflow nasazení se spouští v repu platformy (dispatch)", "PASS" if ok_5a else "FAIL", {k: d1.get(k) for k in ("h1", "h2", "h4", "h5", "issues_repo", "pulls_repo", "published")})
+    # N5b – rolegen: routa github-api povoluje sjednocení repozitářů, tenants.json nese github_repo, org.tenants.github_repo
+    cm = kubectl(a, "-n", NS, "get", "configmap", "rolegen-build", "-o", "jsonpath={.data.tenants\\.json}")
+    try: tj = {t["id"]: t.get("github_repo") for t in json.loads(cm.stdout or "[]")}
+    except Exception: tj = {}
+    gw = kubectl(a, "-n", NS, "get", "configmap", "agentgateway-config", "-o", "jsonpath={.data.config\\.yaml}").stdout or ""
+    org_t = {r_[0]: r_[1] for r_ in db("SELECT tenant_id, github_repo FROM org.tenants") if r_[0] != "error"}
+    d5b = {"tenants_json": tj, "gateway_allows": {r_: (f'"/api/repos/{r_}"' in gw) for r_ in (REPO_PLAT, REPO_DEMO, "akczcz/jiny-repo")}, "org_tenants": org_t}
+    ok_5b = tj.get("demo") == REPO_DEMO and tj.get("acme") == REPO_PLAT and d5b["gateway_allows"][REPO_PLAT] and d5b["gateway_allows"][REPO_DEMO] and not d5b["gateway_allows"]["akczcz/jiny-repo"] and org_t.get("demo") == REPO_DEMO
+    rep.add("N5b", "Konfigurace z Gitu (P4-12a): rolegen tenants.json nese github_repo per tenant (acme = repo platformy, demo = repo zákazníka), autorizace routy github-api v gateway povoluje jen sjednocení těchto repozitářů (cizí repo ne), org.tenants.github_repo synchronizováno při startu aplikace", "PASS" if ok_5b else "FAIL", d5b)
+    lg = J(http("GET", f"{APP}/_live/github", params={"tenant": "demo"}, timeout=120))
+    rep.add("N5c", "Předletová kontrola repozitáře tenanta (P4-12a): GET /repos/<github_repo tenanta> přes gateway (PAT z Key Vaultu) – 200 = PAT vidí soukromé repo zákazníka, 401/404 = zapojení funguje, PAT ho nepokrývá (ostrý běh vyžaduje fine-grained PAT s oběma repozitáři)", "PASS" if lg.get("ok") else ("INFO" if lg.get("wired") else "SKIP"), {k: lg.get(k) for k in ("ok", "status", "wired", "repo", "tenant", "error")})
+    # N4a – dispatch: DEPLOY_DISPATCHED se vstupy (repo tenanta, sha merge, app_path, issue), mock eviduje workflow_dispatch deploy-zakazka.yml@main v repu platformy
+    disp = [e for e in e1 if e.get("kind") == "DEPLOY_DISPATCHED"]; mdis = [d_ for d_ in (gh.get("dispatches") or []) if (d_.get("inputs") or {}).get("zakazka") == z1]
+    merged = next((e for e in pubs if e.get("publish_kind") == "merge"), {}); h5 = next((e for e in e1 if e.get("kind") == "EXECUTED" and e.get("action") == "deploy"), {})
+    d4a = {"dispatched": [e.get("inputs") for e in disp], "mock_dispatches": [{k: d_.get(k) for k in ("repo", "workflow", "ref")} | {"inputs": d_.get("inputs")} for d_ in mdis], "merge_sha": merged.get("sha"), "executed_deploy": bool(h5)}
+    inp0 = (disp[0].get("inputs") if disp else {}) or {}
+    ok_4a = len(disp) == 1 and bool(h5) and inp0.get("repo") == REPO_DEMO and inp0.get("sha") == merged.get("sha") and bool(merged.get("sha")) and inp0.get("app_path") == f"zakazky/{z1}" and str(inp0.get("issue") or "").isdigit() \
+        and len(mdis) == 1 and mdis[0].get("repo") == REPO_PLAT and mdis[0].get("workflow") == "deploy-zakazka.yml" and mdis[0].get("ref") == "main"
+    rep.add("N4a", "Nasazení po H5 (P4-12b): deploy-executor po schválení H5 (PDP allow) spustil workflow_dispatch deploy-zakazka.yml@main v repu platformy se vstupy repo tenanta, sha merge commitu (z merge-executoru), app_path zakazky/<id> a číslo issue; jen artefakt s Dockerfile (mock Vývojář ho zapsal); aplikace nemá žádné cloudové právo", "PASS" if ok_4a else "FAIL", d4a)
+    # N4b – DEPLOYED z komentáře issue, stav workflow a registr org.zakazky.deploy_url
+    depl = next((e for e in e1 if e.get("kind") == "DEPLOYED"), {}); reg = db("SELECT status, deploy_url, deploy_run FROM org.zakazky WHERE zakazka_id = %s", (z1,))
+    agui_state = J(http("GET", f"{APP}/_debug/ledger", params={"zakazka": z1}, timeout=30))
+    d4b = {"deployed": {k: depl.get(k) for k in ("url", "image", "run_url", "app")}, "output": {k: out1.get(k) for k in ("stav", "deploy_url", "deploy_run", "deploy_skipped")}, "org_zakazky": reg[:1], "polls": len([e for e in e1 if e.get("kind") == "DEPLOY_POLL_ERROR"]), "wall_s": round(time.time() - t_n, 1)}
+    ok_4b = out1.get("stav") == "Dokonceno" and str(depl.get("url") or "").startswith("https://zak-") and out1.get("deploy_url") == depl.get("url") and bool(depl.get("run_url")) and reg and reg[0][0] == "Dokonceno" and reg[0][1] == depl.get("url")
+    rep.add("N4b", "Výsledek nasazení (P4-12b): orchestrátor čekal timerem (deploy_status, bez blokující aktivity), běh workflow success → z komentáře issue zakázky `DEPLOYED url=… image=… run=…` (health check dělá workflow) → ledger DEPLOYED, výstup zakázky deploy_url/deploy_run, org.zakazky.deploy_url, karta zakázky v GUI (dlaždice nasazeno); zakázka Dokonceno", "PASS" if ok_4b else "FAIL", d4b)
+    # --- zakázka 2: první dispatch selže → bod nasazeni → schválení = opakovat → Dokonceno ---
+    z2 = f"{tag}-FAILDEPLOY"; d2 = {}; t_2 = time.time()
+    w = run(z2, d2)
+    d2["bod_nasazeni"] = K(w) == "HITL_WAIT" and w.get("bod") == "nasazeni"
+    df = next((e for e in L(z2) if K(e) == "DEPLOY_FAILED"), {}); d2["deploy_failed"] = {k: df.get(k) for k in ("error", "run_url", "conclusion")}
+    if d2["bod_nasazeni"]: d2["approve"] = approve(z2, "nasazeni", w.get("artifact_hash"))
+    st2 = None
+    for _ in range(60):
+        st2 = status(z2)
+        if st2.get("status") in ("COMPLETED", "FAILED", "TERMINATED"): break
+        time.sleep(3)
+    e2 = L(z2); out2 = (st2 or {}).get("output") or {}
+    disp2 = [e for e in e2 if e.get("kind") == "DEPLOY_DISPATCHED"]; ap2 = db("SELECT action, decision FROM org.approvals WHERE workflow_instance = %s AND action = 'deploy.retry'", (z2,))
+    d2.update({"status": (st2 or {}).get("status"), "stav": out2.get("stav"), "deploy_url": out2.get("deploy_url"), "dispatches": len(disp2), "deployed": sum(1 for e in e2 if e.get("kind") == "DEPLOYED"), "failed": sum(1 for e in e2 if e.get("kind") == "DEPLOY_FAILED"), "approvals_retry": ap2, "wall_s": round(time.time() - t_2, 1)})
+    ok_4c = d2["bod_nasazeni"] and bool(df.get("error")) and d2["dispatches"] == 2 and d2["deployed"] == 1 and d2["failed"] == 1 and out2.get("stav") == "Dokonceno" and str(out2.get("deploy_url") or "").startswith("https://zak-") and ap2 and ap2[0][1] == "approve"
+    rep.add("N4c", "Selhání nasazení (P4-12b): běh workflow failure (mock: první dispatch zakázky) → ledger DEPLOY_FAILED + NOTIFY → rozhodovací bod `nasazeni` (karta v GUI s chybou a odkazem na běh); schválení s důvodem (org.approvals deploy.retry) = deploy-executor znovu s tokenem H5 → druhý dispatch success → Dokonceno s URL; zamítnutí/timeout by zakázku pozastavily (merge zůstává, nic veřejně neběží)", "PASS" if ok_4c else "FAIL", d2)
+    rep.add("N4d", "N4/N5: čas", "INFO", {"wall_s": round(time.time() - t_n, 1), "zakazky": [z1, z2]})
+
+
 def live_flow(a, rep, http, led, APP, KC, dsn, kj, tag, shots):
     """P4-2 ostrý běh (jen na vyžádání, platí se): předletová kontrola (klíč modelu i PAT z Key Vaultu platí → 200) a teprve pak zakázka
     s flagem live řízená z GUI jako člověk (adam): Account dialog → H1 → architekt → H2 → vývojář → PR → H4 → merge-executor → H5 → Dokonceno.
@@ -3127,7 +3232,7 @@ def step_live(a, rep, env):
     return step_p2_1(a, rep, env, images=True, identity=True, egress=True, gui=True, live=True)
 
 
-def step_p2_1(a, rep, env, images=False, registry=False, identity=False, egress=False, finops=False, gui=False, tenant=False, gov=False, klas=False, o3=False, e3=False, e4=False, e1=False, e2=False, e6=False, e7=False, e8=False, e9=False, e10=False, e11=False, e12=False, e13=False, m1=False, l1=False, live=False, l2=False, n1=False, n2=False, q1=False, r1=False, r2=False, r3=False, n3=False, v2=False):
+def step_p2_1(a, rep, env, images=False, registry=False, identity=False, egress=False, finops=False, gui=False, tenant=False, gov=False, klas=False, o3=False, e3=False, e4=False, e1=False, e2=False, e6=False, e7=False, e8=False, e9=False, e10=False, e11=False, e12=False, e13=False, m1=False, l1=False, live=False, l2=False, n1=False, n2=False, q1=False, r1=False, r2=False, r3=False, n3=False, v2=False, n4=False):
     """P2-1 na AKS (nahrazuje p1-6): konfigurace gateway a rolegen build z Gitu přes Flux (infra/k8s/rolegen), klíče role × zakázka vydává aplikace;
     harness dodává jen tajemství. Checky P21a–h = P16a–h + ověření původu konfigurace a vydaných klíčů.
     gui (P3-1, U-1): zakázka se místo GitHub HITL řídí z GUI v prohlížeči (Playwright, gui_checks.py) – přihlášení Keycloak, založení, schválení
@@ -3550,6 +3655,7 @@ def step_p2_1(a, rep, env, images=False, registry=False, identity=False, egress=
             rep.add("N2c", "Idle odhlášení GUI (P4-5): bez aktivity člověka (myš, klávesy) se pult odhlásí a token zahodí (výchozí 30 min, měření 20 s přes sessionStorage.agui_idle_s), přihlašovací stránka to říká; keepalive mandátu běží jen při aktivitě posledních 10 min – zapomenutá záložka mandát navždy nedrží (riziko P4-1)", "PASS" if ok_2c else "FAIL", n2c)
             rep.add("N2d", "N2: čas", "INFO", {"wall_s": round(time.time() - t_2, 1)})
         if v2: v2_flow(a, rep, http, led, APP, zid[:-2])   # P4-11 V2: plán úkolů + smyčka review (mock markery)
+        if n4: n4_flow(a, rep, http, led, APP, GHS, dsn, zid[:-2])   # P4-12: repozitář per tenant (N5a–c) + nasazení po H5 (N4a–c) nad mock GitHubem
         if l1: l1_flow(a, rep, http, led, APP, KC, kj, zid[:-2], LOGS / "gui-shots", l2=l2)   # P4-2 L1: zapojení ostrého běhu bez tajemství (živé API 401, GitHub 401, flag live viditelně); P4-3 L2: bez catch-all mocku, GC klíčů + reissue
         if live: live_flow(a, rep, http, led, APP, KC, dsn, kj, zid[:-2], LOGS / "gui-shots")   # P4-2 ostrý běh: živý model + skutečný GitHub (jen p4-2-live, platí se)
         if e11: e11b_check(a, rep, ca_file, t_bao0)   # P3-6 E11b: spany gateway i paměti přes TLS – až po LLM provozu rolí
@@ -3819,7 +3925,7 @@ def rotate_cli(a):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--step", choices=["p1-2", "p1-3", "p1-4", "p1-5", "p1-6", "p2-1", "p2-2", "p2-5", "p2-3", "p2-4", "p2-6", "p3-1", "p3-2", "p3-3", "p3-4", "p3-5", "p3-6", "p4-1", "p4-2", "p4-3", "p4-4", "p4-5", "p4-6", "p4-7", "p4-8", "p4-9", "p4-10", "p4-11", "p4-2-live"], default="p1-2")
+    ap.add_argument("--step", choices=["p1-2", "p1-3", "p1-4", "p1-5", "p1-6", "p2-1", "p2-2", "p2-5", "p2-3", "p2-4", "p2-6", "p3-1", "p3-2", "p3-3", "p3-4", "p3-5", "p3-6", "p4-1", "p4-2", "p4-3", "p4-4", "p4-5", "p4-6", "p4-7", "p4-8", "p4-9", "p4-10", "p4-11", "p4-12", "p4-2-live"], default="p1-2")
     ap.add_argument("--model", default="claude-haiku-4-5")
     ap.add_argument("--dapr-bin-dir", default=os.getenv("DAPR_BIN_DIR", ""), help="p1-3: O-2 identity potřebuje lokální Dapr (placement, scheduler, daprd)")
     ap.add_argument("--kubectl", default=os.getenv("KUBECTL", shutil.which("kubectl") or ""))
@@ -3841,7 +3947,7 @@ def main():
         assert a.kubectl, "chybí KUBECTL"
         for d in (RESULTS, LOGS): d.mkdir(parents=True, exist_ok=True)
         sys.exit(rotate_cli(a))
-    if not a.kubectl or (a.step not in ("p1-6", "p2-1", "p2-2", "p2-5", "p2-3", "p2-4", "p2-6", "p3-1", "p3-2", "p3-3", "p3-4", "p3-5", "p3-6", "p4-1", "p4-2", "p4-3", "p4-4", "p4-5", "p4-6", "p4-7", "p4-8", "p4-9", "p4-10", "p4-11", "p4-2-live") and not (a.opa_bin and a.agentgateway_bin)):
+    if not a.kubectl or (a.step not in ("p1-6", "p2-1", "p2-2", "p2-5", "p2-3", "p2-4", "p2-6", "p3-1", "p3-2", "p3-3", "p3-4", "p3-5", "p3-6", "p4-1", "p4-2", "p4-3", "p4-4", "p4-5", "p4-6", "p4-7", "p4-8", "p4-9", "p4-10", "p4-11", "p4-12", "p4-2-live") and not (a.opa_bin and a.agentgateway_bin)):
         print("chybí KUBECTL, OPA_BIN nebo AGENTGATEWAY_BIN"); sys.exit(2)
     for d in (RESULTS, LOGS): d.mkdir(parents=True, exist_ok=True)
     env = {k: v for k, v in os.environ.items() if k.lower() not in ("anthropic_base_url",)}
@@ -3868,6 +3974,7 @@ def main():
      "p4-9": lambda a, rep, env: step_p2_1(a, rep, env, images=True, identity=True, egress=True, gui=True, tenant=True, gov=True, klas=True, o3=True, e3=True, e4=True, e1=True, e2=True, e6=True, e7=True, e8=True, e9=True, e10=True, e11=True, e12=True, e13=True, m1=True, l1=True, l2=True, n1=True, n2=True, q1=True, r1=True, r2=True, r3=True),   # P4-9: p4-8 + R3a–c (rotace admina Postgresu)
      "p4-10": lambda a, rep, env: step_p2_1(a, rep, env, images=True, identity=True, egress=True, gui=True, tenant=True, gov=True, klas=True, o3=True, e3=True, e4=True, e1=True, e2=True, e6=True, e7=True, e8=True, e9=True, e10=True, e11=True, e12=True, e13=True, m1=True, l1=True, l2=True, n1=True, n2=True, q1=True, r1=True, r2=True, r3=True, n3=True),   # P4-10: p4-9 + N3a–c (pojmenovaný tunnel + Cloudflare Access; SKIP bez nasazení)
      "p4-11": lambda a, rep, env: step_p2_1(a, rep, env, images=True, identity=True, egress=True, gui=True, tenant=True, gov=True, klas=True, o3=True, e3=True, e4=True, e1=True, e2=True, e6=True, e7=True, e8=True, e9=True, e10=True, e11=True, e12=True, e13=True, m1=True, l1=True, l2=True, n1=True, n2=True, q1=True, r1=True, r2=True, r3=True, n3=True, v2=True),   # P4-11: p4-10 + V2a–c (úkoly z plánu ADR, smyčka review)
+     "p4-12": lambda a, rep, env: step_p2_1(a, rep, env, images=True, identity=True, egress=True, gui=True, tenant=True, gov=True, klas=True, o3=True, e3=True, e4=True, e1=True, e2=True, e6=True, e7=True, e8=True, e9=True, e10=True, e11=True, e12=True, e13=True, m1=True, l1=True, l2=True, n1=True, n2=True, q1=True, r1=True, r2=True, r3=True, n3=True, v2=True, n4=True),   # P4-12: p4-11 + N5a–c (repozitář per tenant) + N4a–c (nasazení po H5, mock GitHub Actions)
      "p4-2-live": lambda a, rep, env: step_live(a, rep, env)}[a.step](a, rep, env)   # p4-2-live: ostrý běh (živý model + skutečný GitHub) – jen na vyžádání, platí se   # p3-1: GUI řídí zakázku; registry/finops checky (P25/P26) jsou v p2-6   # p1-6 = alias (od P2-1 je konfigurace z Gitu)
     out = RESULTS / f"{a.step}-{time.strftime('%Y%m%d-%H%M%S')}.json"
     out.write_text(json.dumps({"meta": {"started": time.strftime("%Y-%m-%dT%H:%M:%S"), "step": a.step, "context": a.context, "kind": sh([a.kind, "version"]).stdout.strip() if a.kind else None, "images": IMAGES}, "checks": rep.checks}, ensure_ascii=False, indent=1))

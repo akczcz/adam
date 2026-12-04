@@ -91,7 +91,7 @@ variable "github_token" {
   type        = string
   default     = "mock-github-token"
   sensitive   = true
-  description = "Výchozí (neplatná) hodnota tajemství github-token v Key Vaultu; ostrý fine-grained PAT (jen repo platformy: contents, issues, pull_requests RW) nastaví Adam v Key Vaultu na dobu ostrého běhu a pak ho revokuje – Terraform ho nepřepisuje (P4-2)"
+  description = "Výchozí (neplatná) hodnota tajemství github-token v Key Vaultu; ostrý fine-grained PAT (repo platformy: contents, issues, pull_requests, actions RW; P4-12a: + repozitáře tenantů z tenants.yaml, contents/issues/pull_requests RW) nastaví Adam v Key Vaultu na dobu ostrého běhu a pak ho revokuje – Terraform ho nepřepisuje (P4-2)"
 }
 variable "cloudflare_tunnel_token" {
   type        = string

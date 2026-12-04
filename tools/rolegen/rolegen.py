@@ -47,8 +47,11 @@ def load_roles(d: Path) -> list[dict]:
 TENANT_RE = re.compile(r"^[a-z][a-z0-9-]{1,30}$")
 
 
+GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+
+
 def load_tenants(p: Path | None) -> list[dict]:
-    """knowledge/organization/tenants.yaml (P3-2): id, name, profile, budget_usd, role_pods, humans. Bez souboru = jen acme (zpětná kompatibilita)."""
+    """knowledge/organization/tenants.yaml (P3-2): id, name, profile, budget_usd, role_pods, humans; P4-12a github_repo. Bez souboru = jen acme (zpětná kompatibilita)."""
     if not p or not p.exists(): return [{"id": "acme", "name": "acme", "profile": "standard", "budget_usd": 100, "role_pods": True, "humans": []}]
     ts = (yaml.safe_load(p.read_text()) or {}).get("tenants") or []
     ids = set()
@@ -56,6 +59,8 @@ def load_tenants(p: Path | None) -> list[dict]:
         if not TENANT_RE.match(str(t.get("id", ""))): raise SystemExit(f"{p.name}: tenant id musí být [a-z][a-z0-9-]{{1,30}}: {t.get('id')!r}")
         if t["id"] in ids: raise SystemExit(f"{p.name}: duplicitní tenant {t['id']}")
         ids.add(t["id"]); t.setdefault("profile", "standard"); t.setdefault("budget_usd", 0); t.setdefault("role_pods", False); t.setdefault("humans", [])
+        t.setdefault("github_repo", None)   # P4-12a: repozitář GitHubu tenanta (owner/name); None = repo platformy (aplikace P0_GITHUB_REPO)
+        if t["github_repo"] is not None and not GITHUB_REPO_RE.match(str(t["github_repo"])): raise SystemExit(f"{p.name}: tenant {t['id']}: github_repo musí být owner/name: {t['github_repo']!r}")
     return ts
 
 
@@ -116,7 +121,7 @@ def opa_data(roles, tenants=None):
             "irreversible": [],  # žádná agentní role nemá merge/deploy – vykonává executor (autonomie.md)
             "deny_tool_inputs": r["sandbox"].get("approval", {}).get("deny_tool_inputs", []),
         }
-    return {"roles": out, "tenants": {t["id"]: {"profile": t["profile"], "budget_usd": t["budget_usd"], "role_pods": bool(t["role_pods"])} for t in (tenants or [])}}
+    return {"roles": out, "tenants": {t["id"]: {"profile": t["profile"], "budget_usd": t["budget_usd"], "role_pods": bool(t["role_pods"]), "github_repo": t.get("github_repo")} for t in (tenants or [])}}
 
 
 def gateway_keys(roles, tenant, zakazka):
@@ -262,7 +267,7 @@ def main():
     agent_conf = Path(a.spire_agent_conf).read_text() if Path(a.spire_agent_conf).exists() else ""
     (out / "k8s/tenants.yaml").write_text(yaml.safe_dump_all(tenant_k8s(tenants, agent_conf, roles), sort_keys=False))
     (out / "keycloak").mkdir(exist_ok=True); (out / "keycloak/clients.json").write_text(json.dumps(keycloak_clients(roles, pod_tenants), ensure_ascii=False, indent=1))   # P3-6 E2
-    (out / "registry/tenants.json").write_text(json.dumps([{k: t[k] for k in ("id", "name", "profile", "budget_usd", "role_pods")} | {"namespace": tenant_ns(t["id"]) if t.get("role_pods") else None, "humans": [h["username"] for h in t.get("humans", [])]} for t in tenants], ensure_ascii=False, indent=1))
+    (out / "registry/tenants.json").write_text(json.dumps([{k: t.get(k) for k in ("id", "name", "profile", "budget_usd", "role_pods", "github_repo")} | {"namespace": tenant_ns(t["id"]) if t.get("role_pods") else None, "humans": [h["username"] for h in t.get("humans", [])]} for t in tenants], ensure_ascii=False, indent=1))
     registry = []
     for r in roles:
         srt = r["sandbox"].get("srt_settings")

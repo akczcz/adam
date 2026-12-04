@@ -50,7 +50,9 @@ CREATE TABLE IF NOT EXISTS org.zakazky (
   zakazka_id text PRIMARY KEY, tenant_id text NOT NULL, budget_usd numeric NOT NULL, spent_usd numeric NOT NULL DEFAULT 0,
   spent_by_role jsonb, spend_source text, status text NOT NULL, keys_source text, key_hashes jsonb,
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now());
-"""
+ALTER TABLE org.zakazky ADD COLUMN IF NOT EXISTS deploy_url text;
+ALTER TABLE org.zakazky ADD COLUMN IF NOT EXISTS deploy_run text;
+"""   # P4-12b: deploy_url = veřejná URL nasazené aplikace (DEPLOYED), deploy_run = URL běhu workflow deploy-zakazka
 
 
 DDL_TENANTS = """
@@ -59,7 +61,8 @@ CREATE TABLE IF NOT EXISTS org.tenants (
   tenant_id text PRIMARY KEY, name text NOT NULL, profile text NOT NULL DEFAULT 'standard', budget_usd numeric NOT NULL DEFAULT 0,
   spent_usd numeric NOT NULL DEFAULT 0, role_pods boolean NOT NULL DEFAULT false, namespace text, status text NOT NULL DEFAULT 'active',
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now());
-"""
+ALTER TABLE org.tenants ADD COLUMN IF NOT EXISTS github_repo text;
+"""   # P4-12a: github_repo = repozitář tenanta (tenants.yaml), kam jdou issue/PR/merge/nasazení jeho zakázek
 DDL_GOVERNANCE = """
 CREATE SCHEMA IF NOT EXISTS org;
 CREATE TABLE IF NOT EXISTS org.role_definitions (
@@ -245,9 +248,9 @@ def tenants_sync(tenants: list[dict]) -> dict:
     try:
         c.execute(DDL_TENANTS); c.execute(DDL_ZAKAZKY); c.execute(DDL_APPROVALS); c.execute(DDL_GOVERNANCE); c.execute(DDL_P34)   # P3-4: profile/klasifikace, org.sla_events
         for t in tenants:
-            c.execute("""INSERT INTO org.tenants (tenant_id, name, profile, budget_usd, role_pods, namespace) VALUES (%s, %s, %s, %s, %s, %s)
-                         ON CONFLICT (tenant_id) DO UPDATE SET name = EXCLUDED.name, profile = EXCLUDED.profile, budget_usd = EXCLUDED.budget_usd, role_pods = EXCLUDED.role_pods, namespace = EXCLUDED.namespace, updated_at = now()""",
-                      (t["id"], t.get("name") or t["id"], t.get("profile", "standard"), t.get("budget_usd", 0), bool(t.get("role_pods")), t.get("namespace")))
+            c.execute("""INSERT INTO org.tenants (tenant_id, name, profile, budget_usd, role_pods, namespace, github_repo) VALUES (%s, %s, %s, %s, %s, %s, %s)
+                         ON CONFLICT (tenant_id) DO UPDATE SET name = EXCLUDED.name, profile = EXCLUDED.profile, budget_usd = EXCLUDED.budget_usd, role_pods = EXCLUDED.role_pods, namespace = EXCLUDED.namespace, github_repo = EXCLUDED.github_repo, updated_at = now()""",
+                      (t["id"], t.get("name") or t["id"], t.get("profile", "standard"), t.get("budget_usd", 0), bool(t.get("role_pods")), t.get("namespace"), t.get("github_repo")))
         c.execute(RLS_SQL)
         for t in RLS_TABLES: c.execute(RLS_POLICY.format(t=t))
         return {"written": True, "tenants": [t["id"] for t in tenants], "rls": list(RLS_TABLES)}
@@ -326,7 +329,7 @@ CREATE TABLE IF NOT EXISTS org.approvals (
   channel            text);
 """
 BOD_PROCESS = {"H1": "P1", "H1a": "P1", "H2": "P2", "H4": "P4", "H5": "P5", "rozpocet": "X2"}
-BOD_ACTION = {"H1": "zadani.accept", "H1a": "pravnik.stanovisko", "H2": "navrh.accept", "H4": "pr.merge", "H5": "deploy.apply", "rozpocet": "budget.raise"}   # metriky.md org.approvals.action
+BOD_ACTION = {"H1": "zadani.accept", "H1a": "pravnik.stanovisko", "H2": "navrh.accept", "H4": "pr.merge", "H5": "deploy.apply", "rozpocet": "budget.raise", "nasazeni": "deploy.retry"}   # metriky.md org.approvals.action; P4-12b nasazeni = nasazení selhalo, schválení = opakovat
 
 
 def approval_insert(zid: str, *, tenant: str, bod: str, action: str, artifact_sha: str, approver: str, decision: str, reason: str, expires_at: float, signature: str, channel: str, limits_shown: dict | None = None, artifact_ref: str | None = None) -> bool:
@@ -345,18 +348,20 @@ def approval_insert(zid: str, *, tenant: str, bod: str, action: str, artifact_sh
     finally: c.close()
 
 
-def registry_upsert(zid: str, *, tenant: str, budget_usd: float, spent: dict | None, status: str, keys_source: str | None, key_hashes: dict | None) -> bool:
-    """Řádek zakázky v registru org.zakazky (cena zakázky čitelná z jedné tabulky). False bez DSN nebo při chybě (ledger rozhodne, co s tím)."""
+def registry_upsert(zid: str, *, tenant: str, budget_usd: float, spent: dict | None, status: str, keys_source: str | None, key_hashes: dict | None, deploy: dict | None = None) -> bool:
+    """Řádek zakázky v registru org.zakazky (cena zakázky čitelná z jedné tabulky). False bez DSN nebo při chybě (ledger rozhodne, co s tím).
+    P4-12b: deploy = {"url", "run"} nasazené aplikace (DEPLOYED) – zapisuje se jen když je známý, jinak zůstává."""
     import json
     c = _conn("P0_REGISTRY_DSN")
     if c is None: return False
     try:
         c.execute(DDL_ZAKAZKY)
-        c.execute("""INSERT INTO org.zakazky (zakazka_id, tenant_id, budget_usd, spent_usd, spent_by_role, spend_source, status, keys_source, key_hashes)
-                     VALUES (%s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s::jsonb)
+        c.execute("""INSERT INTO org.zakazky (zakazka_id, tenant_id, budget_usd, spent_usd, spent_by_role, spend_source, status, keys_source, key_hashes, deploy_url, deploy_run)
+                     VALUES (%s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s::jsonb, %s, %s)
                      ON CONFLICT (zakazka_id) DO UPDATE SET spent_usd = EXCLUDED.spent_usd, spent_by_role = EXCLUDED.spent_by_role, spend_source = EXCLUDED.spend_source, budget_usd = EXCLUDED.budget_usd,
-                       status = EXCLUDED.status, keys_source = COALESCE(EXCLUDED.keys_source, org.zakazky.keys_source), key_hashes = COALESCE(EXCLUDED.key_hashes, org.zakazky.key_hashes), updated_at = now()""",
-                  (zid, tenant, budget_usd, (spent or {}).get("total_usd", 0.0), json.dumps((spent or {}).get("by_role") or {}), "budget_usage" if spent else "sdk_usage", status, keys_source, json.dumps(key_hashes or {})))
+                       status = EXCLUDED.status, keys_source = COALESCE(EXCLUDED.keys_source, org.zakazky.keys_source), key_hashes = COALESCE(EXCLUDED.key_hashes, org.zakazky.key_hashes),
+                       deploy_url = COALESCE(EXCLUDED.deploy_url, org.zakazky.deploy_url), deploy_run = COALESCE(EXCLUDED.deploy_run, org.zakazky.deploy_run), updated_at = now()""",
+                  (zid, tenant, budget_usd, (spent or {}).get("total_usd", 0.0), json.dumps((spent or {}).get("by_role") or {}), "budget_usage" if spent else "sdk_usage", status, keys_source, json.dumps(key_hashes or {}), (deploy or {}).get("url"), (deploy or {}).get("run")))
         return True
     except Exception:
         return False

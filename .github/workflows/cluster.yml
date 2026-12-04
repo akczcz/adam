@@ -5,12 +5,12 @@ on:
   workflow_dispatch:
     inputs:
       action:
-        description: stop | start | status | live-sync (ostrá tajemství anthropic-api-key/github-token z Key Vaultu do běžícího clusteru – ESO force-sync, nové pody gateway a aplikace, předletová kontrola) | diag (diagnostika telemetrie – Collector, ClickHouse, gateway; nic nemění) | clickhouse-retention (úklid systémových logů ClickHouse a TTL otel tabulek – harness --ch-retention)
+        description: stop | start | status | live-sync (ostrá tajemství anthropic-api-key/github-token z Key Vaultu do běžícího clusteru – ESO force-sync, nové pody gateway a aplikace, předletová kontrola) | diag (diagnostika telemetrie – Collector, ClickHouse, gateway; nic nemění) | clickhouse-retention (úklid systémových logů ClickHouse a TTL otel tabulek – harness --ch-retention) | deploy-status (P4-12b – nasazené zakázky v Container Apps) | deploy-cleanup (smaže Container Apps zak-* – všechny, nebo jen tag = ID zakázek) | deploy-rollback (tag = ID zakázky – aktivuje předchozí revizi)
         default: status
         type: choice
-        options: [stop, start, status, live-sync, diag, clickhouse-retention, stop-zakazky]
+        options: [stop, start, status, live-sync, diag, clickhouse-retention, stop-zakazky, deploy-status, deploy-cleanup, deploy-rollback]
       tag:
-        description: diag – prefix zakázek běhu harnessu (např. P31-071221); prázdné = jen stav podů a logy. stop-zakazky – ID zakázek oddělená čárkou (úklid zombie zakázek, nález 18)
+        description: diag – prefix zakázek běhu harnessu (např. P31-071221); prázdné = jen stav podů a logy. stop-zakazky – ID zakázek oddělená čárkou (úklid zombie zakázek, nález 18). deploy-cleanup / deploy-rollback – ID zakázek oddělená čárkou (cleanup bez tagu = všechny zak-*)
         default: ''
         type: string
 permissions:
@@ -192,6 +192,31 @@ jobs:
                   print(z, json.dumps(json.load(urllib.request.urlopen(req, timeout=120)), ensure_ascii=False)[:300])
               except Exception as e: print(z, "chyba", type(e).__name__, str(e)[:160])
           PY
+      # P4-12b: nasazené zakázky v Azure Container Apps (prostředí cae-platform-dev, app zak-<id>): stav, úklid (consumption se scale-to-zero
+      # nestojí nic bez provozu, ale prostředí a Log Analytics ano – po demu smazat), rollback = aktivace předchozí revize (traffic 100 %)
+      - if: startsWith(inputs.action, 'deploy-')
+        name: ${{ inputs.action }}
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set +e
+          az extension add -n containerapp --upgrade -o none 2>/dev/null || true
+          apps=$(az containerapp list -g "$RG" --query "[?starts_with(name, 'zak-')].name" -o tsv)
+          case "${{ inputs.action }}" in
+            deploy-status)
+              { echo '## nasazené zakázky (Container Apps)'; az containerapp list -g "$RG" --query "[?starts_with(name, 'zak-')].{app:name, zakazka:tags.zakazka, tenant:tags.tenant, url:properties.configuration.ingress.fqdn, image:properties.template.containers[0].image, revision:properties.latestRevisionName, status:properties.runningStatus}" -o table; } | tee -a "$GITHUB_STEP_SUMMARY";;
+            deploy-cleanup)
+              sel="$apps"; [ -n "$TAG" ] && sel=$(for z in $(echo "$TAG" | tr ',' ' '); do echo "zak-$z" | tr '[:upper:]' '[:lower:]'; done)
+              for app in $sel; do az containerapp delete -g "$RG" -n "$app" --yes -o none && echo "smazáno $app" || echo "nelze smazat $app"; done | tee -a "$GITHUB_STEP_SUMMARY"
+              [ -n "$sel" ] || echo "žádná Container App zak-*" | tee -a "$GITHUB_STEP_SUMMARY";;
+            deploy-rollback)
+              [ -n "$TAG" ] || { echo "deploy-rollback: tag = ID zakázky" | tee -a "$GITHUB_STEP_SUMMARY"; exit 1; }
+              for z in $(echo "$TAG" | tr ',' ' '); do app=$(echo "zak-$z" | tr '[:upper:]' '[:lower:]')
+                prev=$(az containerapp revision list -g "$RG" -n "$app" --query "sort_by([?properties.active==\`false\` || properties.trafficWeight==\`0\`], &properties.createdTime)[-1].name" -o tsv)
+                [ -n "$prev" ] || { echo "$app: žádná předchozí revize" | tee -a "$GITHUB_STEP_SUMMARY"; continue; }
+                az containerapp revision activate -g "$RG" -n "$app" --revision "$prev" -o none && az containerapp ingress traffic set -g "$RG" -n "$app" --revision-weight "$prev=100" -o none && echo "$app: aktivní revize $prev" || echo "$app: rollback selhal"
+              done | tee -a "$GITHUB_STEP_SUMMARY";;
+          esac
       # live-sync (P4-10, 2026-11-19): Adam nastavil ostré hodnoty v Key Vaultu až po startu clusteru → bez kubectl nešlo vynutit ESO sync a nové pody
       # (klíč modelu je env gateway i aplikace; PAT je soubor gateway – watched). Anotace force-sync na třech ExternalSecretech, čekání na refreshTime,
       # rollout restart gateway + aplikace; hodnoty se nikam nevypisují (jen „výchozí (mock)“ / „nastavena“). Předletová kontrola je ve kroku níže.

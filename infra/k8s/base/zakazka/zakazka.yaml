@@ -93,8 +93,13 @@ data:
   P0_GITHUB_PUBLISH: "1"
   P0_HITL_GITHUB: "1"
   P0_GITHUB_API: http://mock-github:9801
-  P0_GITHUB_REPO: akczcz/adam
+  P0_GITHUB_REPO: akczcz/adam             # repo platformy (workflow deploy-zakazka, dogfooding); P4-12a: repo zakázek tenanta = tenants.yaml github_repo (rolegen tenants.json)
   P0_GITHUB_DRYRUN_DIR: /data/github
+  P0_DEPLOY: "1"                          # P4-12b: po H5 deploy-executor spustí workflow_dispatch deploy-zakazka.yml (jen artefakt s Dockerfile); "0" = jen rozhodnutí PDP
+  P0_DEPLOY_WORKFLOW: deploy-zakazka.yml
+  P0_DEPLOY_REF: main
+  P0_DEPLOY_TIMEOUT_S: "900"              # čekání na běh workflow (acr build + containerapp up ≈ 3–6 min); pak bod nasazeni
+  P0_DEPLOY_POLL_S: "30"
   GITHUB_TOKEN: mock
   P0_CLI_MAX_RETRIES: "1"
   P0_GATEWAY_KEYS: issue                 # P2-1: klíče gateway role × zakázka vydá aplikace (gateway_keys.py); harness už P0_ROLE_KEYS nedodává

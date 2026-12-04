@@ -105,7 +105,7 @@ aplikace běžící v Azure → účet za zakázku** na zadání, které je pro 
 AI za celou skupinu a klasifikace podle AI Act“. Pointa pro publikum: firma, která sama podléhá AI Act governance (brána K1–K6, disclosure
 čl. 50 na každém artefaktu, audit), dodá skupině nástroj pro tutéž governance.
 
-- **Předpoklad:** [P4-12](../platforma/p4-provoz.md#p4-12-repozitář-per-tenant-a-nasazení-zakázky-do-azure-po-h5) hotové a změřené na
+- **Předpoklad:** [P4-12](../platforma/p4-provoz.md#p4-12-repozitář-per-tenant-a-nasazení-zakázky-do-azure-po-h5) (implementováno 2026-12-04, neměřeno) změřené na
   mocku (`measure e2e=p4-12`): zakázka běží pod **tenantem `demo`** a publikuje do **soukromého** repa `akczcz/demo-ai-inventura`
   (ne do veřejného `akczcz/adam` – jméno zákazníka a kód POC nepatří ven); bez P4-12b scénář končí jako 1–5 mergem do `main` repa
   tenanta (H5 = jen rozhodnutí PDP) a aplikace v Azure nevznikne.

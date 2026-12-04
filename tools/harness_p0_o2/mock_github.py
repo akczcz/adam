@@ -20,7 +20,10 @@ from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import Response
 
 app = FastAPI()
-S = {"issues": {}, "comments": {}, "refs": {"main": "0" * 40}, "commits": {"0" * 40: {"tree": "t0", "parents": []}}, "blobs": {}, "trees": {}, "pulls": {}, "reviews": {}, "n": 0, "events": [], "git_requests": []}
+S = {"issues": {}, "comments": {}, "refs": {"main": "0" * 40}, "commits": {"0" * 40: {"tree": "t0", "parents": []}}, "blobs": {}, "trees": {}, "pulls": {}, "reviews": {}, "n": 0, "events": [], "git_requests": [], "dispatches": [], "runs": {}}
+# P4-12b: mock GitHub Actions – workflow_dispatch deploy-zakazka.yml → okamžitě dokončený běh (success); zakázka s `FAILDEPLOY` v id → první
+# dispatch failure (bod `nasazeni`), opakování projde. Workflow by na issue zakázky napsal `DEPLOYED url=…`; mock to udělá sám (komentář na
+# inputs.issue), URL = https://zak-<id>.mock.azurecontainerapps.io. Záznamy v S["dispatches"] / S["runs"] čte harness (N4a–c).
 WEBHOOK = os.environ.get("MOCK_GH_WEBHOOK")            # URL bridge; když je nastavená, mock posílá podepsané webhooky
 SECRET = os.environ.get("MOCK_GH_WEBHOOK_SECRET", "").encode()
 # P2-4: git smart HTTP (clone/push z podu role přes gateway) – bare repa pod GIT_ROOT obsluhuje `git http-backend` (CGI). Pre-receive hook
@@ -106,7 +109,7 @@ def emit(event, payload):
 @app.post("/repos/{o}/{r}/issues")
 async def create_issue(o, r, req: Request, x_mock_user: str = Header("platform-bot")):
     b = await req.json(); n = nxt()
-    S["issues"][n] = {"number": n, "title": b["title"], "body": b.get("body", ""), "labels": b.get("labels", []), "user": {"login": x_mock_user}, "html_url": f"https://github.mock/{o}/{r}/issues/{n}", "state": "open"}
+    S["issues"][n] = {"number": n, "title": b["title"], "body": b.get("body", ""), "labels": b.get("labels", []), "user": {"login": x_mock_user}, "html_url": f"https://github.mock/{o}/{r}/issues/{n}", "state": "open", "repo": f"{o}/{r}"}   # repo: P4-12a (repozitář per tenant)
     return S["issues"][n]
 
 
@@ -171,7 +174,7 @@ async def patch_ref(o, r, branch, req: Request):
 @app.post("/repos/{o}/{r}/pulls")
 async def create_pull(o, r, req: Request, x_mock_user: str = Header("platform-bot")):
     b = await req.json(); n = nxt()
-    S["pulls"][n] = {"number": n, "title": b["title"], "body": b.get("body", ""), "head": {"ref": b["head"], "sha": S["refs"].get(b["head"])}, "base": {"ref": b["base"]}, "user": {"login": x_mock_user}, "html_url": f"https://github.mock/{o}/{r}/pull/{n}", "state": "open", "merged": False}
+    S["pulls"][n] = {"number": n, "title": b["title"], "body": b.get("body", ""), "head": {"ref": b["head"], "sha": S["refs"].get(b["head"])}, "base": {"ref": b["base"]}, "user": {"login": x_mock_user}, "html_url": f"https://github.mock/{o}/{r}/pull/{n}", "state": "open", "merged": False, "repo": f"{o}/{r}"}
     return S["pulls"][n]
 
 
@@ -202,6 +205,35 @@ async def merge_pull(o, r, n: int, req: Request):
     m = sha({"merge": n}); S["commits"][m] = {"tree": "merged", "parents": [S["refs"]["main"], p["head"]["sha"]], "message": f"Merge PR #{n}"}; S["refs"]["main"] = m
     p["merged"] = True; p["state"] = "closed"; p["merge_commit_sha"] = m
     return {"merged": True, "sha": m, "message": "Pull Request successfully merged"}
+
+
+# --- P4-12b: GitHub Actions (workflow_dispatch + runs) -------------------------------------------------------------------------------
+@app.post("/repos/{o}/{r}/actions/workflows/{wf}/dispatches", status_code=204)
+async def dispatch(o, r, wf, req: Request):
+    b = await req.json(); inputs = b.get("inputs") or {}; zid = str(inputs.get("zakazka") or ""); rid = nxt()
+    earlier = [d for d in S["dispatches"] if d["inputs"].get("zakazka") == zid]
+    fail = "FAILDEPLOY" in zid and not earlier
+    S["dispatches"].append({"id": rid, "repo": f"{o}/{r}", "workflow": wf, "ref": b.get("ref"), "inputs": inputs, "ts": time.time()})
+    created = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    S["runs"][rid] = {"id": rid, "name": f"deploy {zid}", "display_title": f"deploy {zid}", "event": "workflow_dispatch", "status": "completed", "conclusion": "failure" if fail else "success",
+                      "created_at": created, "updated_at": created, "html_url": f"https://github.mock/{o}/{r}/actions/runs/{rid}", "path": f".github/workflows/{wf}", "head_sha": inputs.get("sha")}
+    if str(inputs.get("issue") or "").isdigit():
+        app_ = f"zak-{zid.lower()}"; url = f"https://{app_}.mock.azurecontainerapps.io"
+        body = (f"DEPLOY_FAILED az acr build selhal (mock: první pokus zakázky) · run {S['runs'][rid]['html_url']}" if fail else f"DEPLOYED url={url} image=acr.mock/zakazky/{zid.lower()}:{str(inputs.get('sha') or 'nosha')[:12]} run={S['runs'][rid]['html_url']}")
+        S["comments"].setdefault(int(inputs["issue"]), []).append({"id": nxt(), "body": body, "user": {"login": "github-actions[bot]"}, "created_at": time.time()})
+    return Response(status_code=204)
+
+
+@app.get("/repos/{o}/{r}/actions/workflows/{wf}/runs")
+async def workflow_runs(o, r, wf, event: str = "", per_page: int = 30):
+    runs = [x for x in S["runs"].values() if x["path"].endswith(wf) and (not event or x["event"] == event)]
+    return {"total_count": len(runs), "workflow_runs": sorted(runs, key=lambda x: -x["id"])[:per_page]}
+
+
+@app.get("/repos/{o}/{r}/actions/runs/{rid}")
+async def workflow_run(o, r, rid: int):
+    if rid not in S["runs"]: raise HTTPException(404)
+    return S["runs"][rid]
 
 
 @app.get("/_debug/state")
