@@ -3026,12 +3026,19 @@ def s6_flow(a, rep, http, led, APP, KC, dsn, kj, shots, zid=None):
             if g.t("login-submit").count(): g.login("demo", hpw("demo")); no_idle()
             g.open_thread(z)
         except Exception as e: gui.setdefault("relogin_errors", []).append(f"{type(e).__name__}: {str(e)[:120]}")
+    def relogin_401(where):   # 2. běh: po ~1 h bez HTTP provozu GUI refresh tokenu selhal (SSO session idle Keycloaku), GUI token zahodilo → run „401: chybí token“ natrvalo
+        gui.setdefault("relogins", []).append({"t": time.strftime("%H:%M:%S"), "where": where[:120]})
+        try:
+            g.relogin(); no_idle(); g.open_thread(z)
+            if g.t("mandat-renew").count(): gui.setdefault("mandat_renew", []).append(g.mandat_renew().get("msg"))   # mandát držitele mohl mezitím vypršet – obnoví jen člověk
+        except Exception as e: gui.setdefault("relogin_errors", []).append(f"{type(e).__name__}: {str(e)[:120]}")
     def wait_any(timeout):
         t0 = time.time()
         while True:
             try: r = g.wait_any_interrupt(min(120, max(1, timeout - (time.time() - t0))))
             except Exception as e: relogin(f"wait_any: {type(e).__name__}: {str(e)[:80]}"); r = {"kind": None, "bod": None, "run_status": ""}
             if r.get("kind") or r.get("run_status") in ("finished", "cancelled") or time.time() - t0 >= timeout: r["waited_s"] = round(time.time() - t0, 1); return r
+            if r.get("run_status") == "error" and str(r.get("error") or "").strip().startswith("401"): relogin_401(f"run error: {str(r.get('error'))[:60]}"); continue
             if not r.get("run_status") and g.t("login-submit").count(): relogin("login page shown")
             try: g.page.mouse.move(200 + int(time.time()) % 50, 300)   # aktivita člověka pro idle hlídač GUI
             except Exception: pass
@@ -3044,7 +3051,10 @@ def s6_flow(a, rep, http, led, APP, KC, dsn, kj, shots, zid=None):
             try: gui["open"] = g.open_thread(z)
             except Exception as e: gui["open"] = {"error": f"{type(e).__name__}: {str(e)[:120]}"}; g.goto(f"#/t/{z}"); g.page.wait_for_timeout(3000)
             st0 = status(z); gui["status_before"] = st0.get("status")
-            if st0.get("status") == "SUSPENDED" or g.t("resume-button").count():
+            if st0.get("status") in ("FAILED", "COMPLETED", "TERMINATED") or str(st0.get("status", "")).startswith("http"):   # nelze pokračovat → nová zakázka (stejný běh)
+                gui["resume_impossible"] = {"status": st0.get("status"), "failure": st0.get("failure")}; zid = None; z = f"S6-{time.strftime('%m%d%H%M')}"; gui["zakazka"] = z
+                gui["create"] = g.create_thread(z, S6_POPTAVKA, budget=8, live=True)
+            elif st0.get("status") == "SUSPENDED" or g.t("resume-button").count():
                 g.t("resume-button").wait_for(timeout=30_000); g.t("resume-button").click(); g.t("resume-reason").fill("Pokračování scénáře 6 po restartu clusteru (1. běh přerušen odhlášením GUI harnessu, ne chybou firmy).")
                 rid0 = g.t("run-id").inner_text(); g.t("resume-confirm").click()
                 g.page.wait_for_function(f"document.querySelector('[data-testid=run-id]') && document.querySelector('[data-testid=run-id]').textContent !== {json.dumps(rid0)}", timeout=60_000); g.shot("s6-resumed"); gui["resumed"] = True
@@ -3112,7 +3122,7 @@ def s6_flow(a, rep, http, led, APP, KC, dsn, kj, shots, zid=None):
         with psycopg.connect(dsn("org"), autocommit=True, connect_timeout=10) as c:
             row = c.execute("SELECT budget_usd, spent_usd, status, deploy_url FROM org.zakazky WHERE zakazka_id = %s", (z,)).fetchone()
         spent = {"budget_usd": float(row[0]) if row and row[0] is not None else None, "spent_usd": float(row[1]) if row and row[1] is not None else None, "status": row[2] if row else None, "deploy_url": row[3] if row else None}
-    except Exception as e: spent = {"error": f"{type(e).__name__}: {str(e)[:160]}"}
+    except Exception as e: spent = {"error": f"{type(e).__name__}: {str(e)[:160]}", "gui_state": (fin.get("state") or {}), "status_json": {k: st.get(k) for k in ("status", "spent_usd", "budget_usd", "output")}}
     def ts(pred):
         e = next((x for x in Lz if pred(x)), None); return e.get("ts") if e else None
     t_start = ts(lambda e: K(e) == "ZAKAZKA_START"); t_end = (max((e.get("ts") or 0) for e in Lz) if Lz else None)
