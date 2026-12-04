@@ -42,19 +42,31 @@ data:
     \ request.method == \"POST\"\n    backendAuth:\n      key:\n        value:\n \
     \         file: /etc/platform-egress/git/token\n        location:\n          header:\n\
     \            name: Authorization\n            prefix: 'Bearer '\n  backends:\n\
-    \  - host: $GIT_BACKEND_HOST\n- name: mirror-shared\n  gateways: secure/mirror\n\
-    \  matches:\n  - path:\n      pathPrefix: /\n  policies:\n    authorization:\n\
-    \      rules:\n      - allow: request.method == \"GET\"\n  backends:\n  - host:\
-    \ $MIRROR_BACKEND_HOST\n- name: github-api\n  gateways: secure/github\n  matches:\n\
-    \  - path:\n      pathPrefix: /api\n  policies:\n    authorization:\n      rules:\n\
-    \      - allow: (request.path == \"/api/repos/akczcz/adam\" || request.path.startsWith(\"\
-    /api/repos/akczcz/adam/\")\n          || request.path == \"/repos/akczcz/adam\"\
-    \ || request.path.startsWith(\"/repos/akczcz/adam/\"))\n          && (request.method\
-    \ == \"GET\" || request.method == \"POST\" || request.method\n          == \"\
-    PATCH\" || request.method == \"PUT\")\n    urlRewrite:\n      path:\n        prefix:\
-    \ /\n      authority:\n        full: api.github.com\n    backendAuth:\n      key:\n\
-    \        value:\n          file: /etc/platform-egress/github/token\n        location:\n\
-    \          header:\n            name: Authorization\n            prefix: 'Bearer\
-    \ '\n    requestHeaderModifier:\n      set:\n        user-agent: adam-platform-agentgateway\n\
+    \  - host: $GIT_BACKEND_HOST\n- name: git-demo\n  gateways: secure/git\n  matches:\n\
+    \  - path:\n      pathPrefix: /demo/\n  policies:\n    authorization:\n      rules:\n\
+    \      - allow: request.method == \"GET\" || request.method == \"POST\"\n    backendAuth:\n\
+    \      key:\n        value:\n          file: /etc/platform-egress/git/token\n\
+    \        location:\n          header:\n            name: Authorization\n     \
+    \       prefix: 'Bearer '\n  backends:\n  - host: $GIT_BACKEND_HOST\n- name: mirror-shared\n\
+    \  gateways: secure/mirror\n  matches:\n  - path:\n      pathPrefix: /\n  policies:\n\
+    \    authorization:\n      rules:\n      - allow: request.method == \"GET\"\n\
+    \  backends:\n  - host: $MIRROR_BACKEND_HOST\n- name: github-api\n  gateways:\
+    \ secure/github\n  matches:\n  - path:\n      pathPrefix: /api\n  policies:\n\
+    \    authorization:\n      rules:\n      - allow: (request.path == \"/api/repos/akczcz/adam\"\
+    \ || request.path.startsWith(\"/api/repos/akczcz/adam/\")\n          || request.path\
+    \ == \"/repos/akczcz/adam\" || request.path.startsWith(\"/repos/akczcz/adam/\"\
+    )\n          || request.path == \"/api/repos/akczcz/demo-ai-inventura\" || request.path.startsWith(\"\
+    /api/repos/akczcz/demo-ai-inventura/\")\n          || request.path == \"/repos/akczcz/demo-ai-inventura\"\
+    \ || request.path.startsWith(\"/repos/akczcz/demo-ai-inventura/\"))\n        \
+    \  && (request.method == \"GET\" || request.method == \"POST\" || request.method\n\
+    \          == \"PATCH\" || request.method == \"PUT\") && (!request.path.contains(\"\
+    /actions/\")\n          || request.path.endsWith(\"/actions/workflows/deploy-zakazka.yml/dispatches\"\
+    )\n          || request.path.endsWith(\"/actions/workflows/deploy-zakazka.yml/runs\"\
+    ) ||\n          (request.path.contains(\"/actions/runs/\") && request.method ==\
+    \ \"GET\"))\n    urlRewrite:\n      path:\n        prefix: /\n      authority:\n\
+    \        full: api.github.com\n    backendAuth:\n      key:\n        value:\n\
+    \          file: /etc/platform-egress/github/token\n        location:\n      \
+    \    header:\n            name: Authorization\n            prefix: 'Bearer '\n\
+    \    requestHeaderModifier:\n      set:\n        user-agent: adam-platform-agentgateway\n\
     \  backends:\n  - host: $GITHUB_API_BACKEND_HOST\n    policies:\n      backendTLS:\n\
     \        hostname: api.github.com\n"

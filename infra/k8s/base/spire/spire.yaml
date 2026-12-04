@@ -102,7 +102,7 @@ data:
         plugin_data {
           clusters = {
             "platform" = {
-              service_account_allow_list = ["platform-data:spire-agent", "tenant-acme:role-account", "tenant-acme:role-architekt", "tenant-acme:role-reviewer", "tenant-acme:role-sre", "tenant-acme:role-vyvojar", "tenant-beta:role-account", "tenant-beta:role-architekt", "tenant-beta:role-reviewer", "tenant-beta:role-sre", "tenant-beta:role-vyvojar"]   # GENEROVÁNO rolegen (tenants.yaml): sidecar spire-agent podu role jen z SA role v ns tenantů (P2-3 Kata: hostPath socket do VM nevede)
+              service_account_allow_list = ["platform-data:spire-agent", "tenant-acme:role-account", "tenant-acme:role-architekt", "tenant-acme:role-reviewer", "tenant-acme:role-sre", "tenant-acme:role-vyvojar", "tenant-beta:role-account", "tenant-beta:role-architekt", "tenant-beta:role-reviewer", "tenant-beta:role-sre", "tenant-beta:role-vyvojar", "tenant-demo:role-account", "tenant-demo:role-architekt", "tenant-demo:role-reviewer", "tenant-demo:role-sre", "tenant-demo:role-vyvojar"]   # GENEROVÁNO rolegen (tenants.yaml): sidecar spire-agent podu role jen z SA role v ns tenantů (P2-3 Kata: hostPath socket do VM nevede)
               use_pod_uid_for_agent_id = true                                                 # P3-6 E5 (SPIRE 1.15.3+): agent ID = …/k8s_psat/platform/pod/<pod-UID>, ne UID uzlu – sidecary paralelních podů na jednom uzlu Kata se nepřetahují o jeden záznam agenta (AGENT_NOT_ACTIVE → reattest ping-pong, nález P3-5)
               allowed_pod_label_keys = ["platform.role"]                                          # selektor k8s_psat:agent_pod_label:platform.role:<role> → alias uzlu per role
             }

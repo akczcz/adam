@@ -73,7 +73,7 @@ resource "azurerm_key_vault_secret" "github_token" {
   name         = "github-token"
   value        = var.github_token
   key_vault_id = azurerm_key_vault.kv.id
-  content_type = "GitHub fine-grained PAT (repo platformy: contents, issues, pull_requests) pro ostrý běh – jen v gateway (backendAuth), ne v Gitu ani v aplikaci"
+  content_type = "GitHub fine-grained PAT (repo platformy: contents, issues, pull_requests, actions; P4-12a repozitáře tenantů z tenants.yaml: contents, issues, pull_requests) pro ostrý běh – jen v gateway (backendAuth) a ve workflow deploy-zakazka, ne v Gitu ani v aplikaci"
   tags         = var.tags
   depends_on   = [time_sleep.kv_rbac]
   lifecycle { ignore_changes = [value] }
@@ -164,11 +164,11 @@ resource "azurerm_key_vault_secret" "pg_role_password" {
   lifecycle { ignore_changes = [value] }
 }
 
-# --- P4-6: hesla lidí harnessu (adam, bea, platform-admin, probe) – dosud dev literály v realm-p0.json (Git) a tím i na veřejné URL (P4-4).
+# --- P4-6: hesla lidí harnessu (adam, bea, platform-admin, probe; P4-12a demo) – dosud dev literály v realm-p0.json (Git) a tím i na veřejné URL (P4-4).
 # Náhodná hodnota v Key Vaultu → ESO Secret keycloak-humans (KC_HUMAN_PW_* pro placeholdery ${...} v realm JSON při importu, P0_HUMAN_PASSWORDS
 # pro harness/promo). Existující realm import nemění → běžící instanci otočí harness jako operátor (admin API reset-password), jako u admina (E9).
 resource "random_password" "kc_human" {
-  for_each = toset(["adam", "bea", "platform-admin", "probe"])
+  for_each = toset(["adam", "bea", "platform-admin", "probe", "demo"]) # P4-12a: demo = člověk tenanta demo (scénář 6)
   length   = 24
   special  = false
 }

@@ -1,6 +1,8 @@
 # Tenanti platformy (P3-2) – jediný zdroj pravdy pro: namespace a NetworkPolicy podů rolí (tenant-<id>), SPIRE entries
 # (spiffe://platform/role/<role>/<id>), OPA data `tenants`, registr `org.tenants` (strop 30d), routy egressu gateway (/<id>/),
-# lidi tenanta v Keycloaku (atribut tenant_id; realm-p0.json musí mít tytéž uživatele – render_k8s.py --check to hlídá).
+# lidi tenanta v Keycloaku (atribut tenant_id; realm-p0.json musí mít tytéž uživatele – render_k8s.py --check to hlídá),
+# P4-12a: repozitář GitHubu per tenant (`github_repo`): issue/PR/merge zakázek tenanta jdou do něj (aplikace repo_of), routa gateway
+# github-api povolí sjednocení repozitářů (platforma + tenanti), jeden fine-grained PAT v Key Vaultu pokrývá všechny; bez pole = repo platformy.
 # Tenant `platform` = průřez (governance, admin): žádné pody rolí, vidí všechny thready v GUI, RLS `app.tenant_id = platform`.
 tenants:
   - id: acme
@@ -8,6 +10,7 @@ tenants:
     profile: standard          # klasifikační brána (autonomie.md P1a): standard | high-risk-III/4 | high-risk-III/2
     budget_usd: 100            # strop 30d = součet útraty zakázek tenanta (org.zakazky.spent_usd); nad něj budget_gate → BudgetExceeded tenant-sum
     role_pods: true            # namespace tenant-acme pro pody rolí
+    github_repo: akczcz/adam   # dogfooding: artefakty zakázek do repa platformy (výchozí, kdyby pole chybělo)
     humans:
       - {username: adam, roles: [human, reviewer]}
   - id: beta
@@ -17,6 +20,14 @@ tenants:
     role_pods: true
     humans:
       - {username: bea, roles: [human]}
+  - id: demo
+    name: Demo – holdingový zákazník (eval scénář 6, soukromý repozitář)
+    profile: standard
+    budget_usd: 40             # scénář 6: zakázka 8 USD (Haiku) až ~20 USD (Sonnet) + rezerva na opakování
+    role_pods: true
+    github_repo: akczcz/demo-ai-inventura   # P4-12a: soukromý repozitář zákazníka – issue, PR, merge i nasazení (zakazky/<id>/) mimo veřejné repo platformy
+    humans:
+      - {username: demo, roles: [human, reviewer]}
   - id: platform
     name: Platforma – governance a průřez
     profile: standard

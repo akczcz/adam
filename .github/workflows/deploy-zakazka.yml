@@ -1,0 +1,143 @@
+# P4-12b: nasazení zakázky do Azure Container Apps po schválení H5. Spouští ho deploy-executor aplikace (workflow_dispatch přes gateway, PAT
+# s právem actions:write jen v gateway) – aplikace nemá žádné cloudové právo, nasazuje identita OIDC environmentu dev (Contributor na RG).
+# Vstup: repozitář tenanta (tenants.yaml github_repo), id zakázky, sha merge commitu, cesta aplikace (zakazky/<id>/ s Dockerfile), číslo issue.
+# Výstup: obraz zakazky/<id>:<sha7> v ACR (az acr build – build běží v ACR, ne na runneru), Container App zak-<id> (consumption, scale-to-zero,
+# externí ingress 8080), health check GET /health = 200, komentář na issue zakázky `DEPLOYED url=… image=… run=…` (čte ho aplikace,
+# deploy_status) nebo `DEPLOY_FAILED …`. Rollback = `az containerapp revision activate` předchozí revize; úklid = cluster.yml deploy-cleanup.
+name: deploy-zakazka
+run-name: deploy ${{ inputs.zakazka }}   # aplikace (deploy_status) hledá běh podle názvu; neměnit bez změny app.py
+on:
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: repozitář tenanta se zdroji zakázky (owner/name; tenants.yaml github_repo)
+        required: true
+        type: string
+      zakazka:
+        description: id zakázky (zakazky/<id>/Dockerfile; app zak-<id>)
+        required: true
+        type: string
+      sha:
+        description: sha merge commitu v repozitáři tenanta (prázdné = main)
+        default: ''
+        type: string
+      app_path:
+        description: cesta k aplikaci (Dockerfile) v repozitáři tenanta; prázdné = zakazky/<id>
+        default: ''
+        type: string
+      issue:
+        description: číslo issue zakázky v repozitáři tenanta (sem jde DEPLOYED/DEPLOY_FAILED); prázdné = bez komentáře
+        default: ''
+        type: string
+      tenant:
+        description: tenant zakázky (jen tag zdroje v Azure)
+        default: ''
+        type: string
+permissions:
+  id-token: write
+  contents: read
+concurrency: deploy-${{ inputs.zakazka }}   # opakování z bodu nasazeni nesmí běžet souběžně s předchozím pokusem
+jobs:
+  deploy:
+    if: vars.AZURE_CLIENT_ID != ''
+    runs-on: ubuntu-latest
+    environment: dev # OIDC subjekt repo:…:environment:dev má federaci; ref jiné větve než main ne
+    env:
+      RG: ${{ vars.TF_STATE_RG }}
+      ACR: acrplatformdev${{ vars.NAME_SUFFIX }}
+      KV: kv-platform-dev-${{ vars.NAME_SUFFIX }}
+      CAE: cae-platform-dev
+      DEPLOY_ID: id-zakazky-deploy-${{ vars.NAME_SUFFIX }}
+      REPO: ${{ inputs.repo }}
+      ZAKAZKA: ${{ inputs.zakazka }}
+      SHA: ${{ inputs.sha }}
+      ISSUE: ${{ inputs.issue }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: kontrola vstupů (id zakázky, repozitář, cesta – vstupy přicházejí z aplikace, ne od člověka)
+        id: inp
+        run: |
+          set -euo pipefail
+          [[ "$ZAKAZKA" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{2,39}$ ]] || { echo "neplatné id zakázky"; exit 1; }
+          [[ "$REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "neplatný repozitář"; exit 1; }
+          [[ -z "$SHA" || "$SHA" =~ ^[0-9a-f]{7,40}$ ]] || { echo "neplatné sha"; exit 1; }
+          [[ -z "$ISSUE" || "$ISSUE" =~ ^[0-9]{1,8}$ ]] || { echo "neplatné číslo issue"; exit 1; }
+          app_path="${{ inputs.app_path }}"; app_path="${app_path:-zakazky/$ZAKAZKA}"
+          [[ "$app_path" =~ ^[A-Za-z0-9_./-]+$ && "$app_path" != *..* ]] || { echo "neplatná cesta aplikace"; exit 1; }
+          app=$(echo "zak-$ZAKAZKA" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9-\n' '-' | cut -c1-32 | sed 's/-*$//')   # jméno Container App: [a-z0-9-], ≤ 32
+          echo "app=$app" >> "$GITHUB_OUTPUT"; echo "app_path=$app_path" >> "$GITHUB_OUTPUT"
+          echo "image=zakazky/$(echo "$ZAKAZKA" | tr '[:upper:]' '[:lower:]'):${SHA:-main}" | cut -c1-120 >> "$GITHUB_OUTPUT"
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: PAT z Key Vaultu (github-token – tentýž, který vkládá gateway; jen do masky, nikam se nevypisuje)
+        id: pat
+        run: |
+          set -euo pipefail
+          tok=$(az keyvault secret show --vault-name "$KV" -n github-token --query value -o tsv)
+          echo "::add-mask::$tok"; echo "token=$tok" >> "$GITHUB_OUTPUT"
+      - name: zdroje zakázky z repozitáře tenanta (merge commit)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.repo }}
+          ref: ${{ inputs.sha || 'main' }}
+          token: ${{ steps.pat.outputs.token }}
+          path: src
+          persist-credentials: false
+      - name: Dockerfile zakázky existuje
+        run: |
+          set -euo pipefail
+          test -f "src/${{ steps.inp.outputs.app_path }}/Dockerfile" || { echo "DEPLOY_FAILED chybí ${{ steps.inp.outputs.app_path }}/Dockerfile v $REPO@${SHA:-main}"; exit 1; }
+          echo "build context: $(find "src/${{ steps.inp.outputs.app_path }}" -type f | wc -l) souborů"
+      - name: obraz v ACR (az acr build – build v registru, ne na runneru)
+        run: |
+          set -euo pipefail
+          az acr build -r "$ACR" -t "${{ steps.inp.outputs.image }}" -f "src/${{ steps.inp.outputs.app_path }}/Dockerfile" "src/${{ steps.inp.outputs.app_path }}" --no-logs -o none \
+            || { echo "DEPLOY_FAILED az acr build selhal (Dockerfile zakázky)"; exit 1; }
+      - name: Container App zak-<id> (create / update, consumption, scale-to-zero, ingress 8080, obraz identitou AcrPull)
+        id: app
+        run: |
+          set -euo pipefail
+          az extension add -n containerapp --upgrade -o none 2>/dev/null || true
+          app="${{ steps.inp.outputs.app }}"; img="$ACR.azurecr.io/${{ steps.inp.outputs.image }}"
+          idres=$(az identity show -g "$RG" -n "$DEPLOY_ID" --query id -o tsv)
+          if az containerapp show -g "$RG" -n "$app" -o none 2>/dev/null; then
+            az containerapp update -g "$RG" -n "$app" --image "$img" --revision-suffix "r$(date +%s)" -o none \
+              || { echo "DEPLOY_FAILED containerapp update selhal"; exit 1; }
+          else
+            az containerapp create -g "$RG" -n "$app" --environment "$CAE" --image "$img" --registry-server "$ACR.azurecr.io" --registry-identity "$idres" --user-assigned "$idres" \
+              --ingress external --target-port 8080 --min-replicas 0 --max-replicas 1 --cpu 0.25 --memory 0.5Gi \
+              --tags "zakazka=$ZAKAZKA" "tenant=${{ inputs.tenant }}" "repo=$REPO" "projekt=adam-platform" -o none \
+              || { echo "DEPLOY_FAILED containerapp create selhal"; exit 1; }
+          fi
+          fqdn=$(az containerapp show -g "$RG" -n "$app" --query properties.configuration.ingress.fqdn -o tsv)
+          echo "url=https://$fqdn" >> "$GITHUB_OUTPUT"; echo "image=$img" >> "$GITHUB_OUTPUT"
+      - name: health check (GET /health = 200; studený start scale-to-zero až ~1 min)
+        run: |
+          set -euo pipefail
+          url="${{ steps.app.outputs.url }}/health"
+          for i in $(seq 1 24); do
+            code=$(curl -s -m 20 -o /dev/null -w '%{http_code}' "$url" || true)
+            [ "$code" = "200" ] && { echo "health 200 ($i)"; exit 0; }
+            sleep 5
+          done
+          echo "DEPLOY_FAILED health check $url → $code"; exit 1
+      - name: výsledek na issue zakázky (DEPLOYED / DEPLOY_FAILED) a do souhrnu
+        if: always()
+        env:
+          PAT: ${{ steps.pat.outputs.token }}
+          URL: ${{ steps.app.outputs.url }}
+          IMG: ${{ steps.app.outputs.image }}
+          APP: ${{ steps.inp.outputs.app }}
+        run: |
+          set +e
+          if [ "${{ job.status }}" = "success" ]; then body="DEPLOYED url=$URL image=$IMG run=$RUN_URL app=$APP"
+          else body="DEPLOY_FAILED krok před health checkem selhal (viz běh) run=$RUN_URL"; fi
+          echo "## deploy $ZAKAZKA"; echo "$body"; { echo "## deploy $ZAKAZKA"; echo "$body"; } >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "$ISSUE" ] && [ -n "$PAT" ]; then
+            code=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $PAT" -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" \
+              "https://api.github.com/repos/$REPO/issues/$ISSUE/comments" -d "$(printf '%s' "$body" | python3 -c 'import json,sys; print(json.dumps({"body": "> Tento komentář zapsal workflow deploy-zakazka platformy (AI agent nasazení neprováděl; H5 schválil člověk).\n\n" + sys.stdin.read()}))')")
+            echo "komentář na issue #$ISSUE: http $code" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi

@@ -459,6 +459,30 @@
       }
     },
     {
+      "username": "demo",
+      "enabled": true,
+      "email": "demo@demo.test",
+      "emailVerified": true,
+      "firstName": "Demo",
+      "lastName": "Zadavatel",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "${KC_HUMAN_PW_DEMO}",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [
+        "reviewer",
+        "human"
+      ],
+      "attributes": {
+        "tenant_id": [
+          "demo"
+        ]
+      }
+    },
+    {
       "username": "platform-admin",
       "enabled": true,
       "email": "admin@platform.test",

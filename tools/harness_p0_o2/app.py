@@ -28,6 +28,7 @@ import re
 import sys
 import threading
 import time
+from datetime import datetime   # P4-12b: created_at běhů GitHub Actions
 
 if __name__ == "__main__": sys.modules.setdefault("app", sys.modules[__name__])   # P4-1 nález (M1b, 2. běh): `import app` z gateway_keys/aktivit jinak vytvoří DRUHOU kopii modulu (vlastní _SUBJECTS, vlastní runtime) a její agui.CTX.update přepíše callbacky GUI → obnova mandátu z GUI šla do jiného slovníku než subject_for_role rolí
 
@@ -524,9 +525,20 @@ def role_reviewer(ctx, inp):
 
 
 # --- GitHub publisher (artefakty naostro) --------------------------------------------------------------------------------
-GH_REPO = os.environ.get("P0_GITHUB_REPO", "akczcz/adam")
+GH_REPO = os.environ.get("P0_GITHUB_REPO", "akczcz/adam")        # repozitář platformy: výchozí cíl publikace a domov workflow deploy-zakazka (P4-12b)
 GH_PUBLISH = os.environ.get("P0_GITHUB_PUBLISH") == "1"          # bez flagu = suchý běh: payloady do logs/github-dryrun, nic neodejde
 GH_DRYRUN_DIR = os.environ.get("P0_GITHUB_DRYRUN_DIR", "logs/github-dryrun")
+GH_DEPLOY = os.environ.get("P0_DEPLOY", "1") == "1"                                  # P4-12b: po H5 spustit workflow nasazení (workflow_dispatch v repu platformy); "0" = jen rozhodnutí PDP jako dřív
+GH_DEPLOY_WORKFLOW = os.environ.get("P0_DEPLOY_WORKFLOW", "deploy-zakazka.yml")      # P4-12b: soubor workflow v repu platformy (.github/workflows)
+GH_DEPLOY_REF = os.environ.get("P0_DEPLOY_REF", "main")                               # P4-12b: ref repa platformy, ze kterého workflow běží (OIDC environment dev má federaci jen pro main)
+
+
+def repo_of(z):
+    """P4-12a: repozitář GitHubu zakázky = `github_repo` jejího tenanta (tenants.yaml → rolegen tenants.json), jinak repo platformy.
+    Issue, PR, merge i soubory zakázky (zakazky/<id>/) tak u externího zákazníka nejdou do veřejného repa platformy."""
+    tid = (z or {}).get("tenant") or os.environ.get("P0_TENANT", "acme")
+    t = next((t for t in TENANTS if t.get("id") == tid), None) if "TENANTS" in globals() else None
+    return (t or {}).get("github_repo") or GH_REPO
 
 
 def _disclosure(role, channel):
@@ -568,14 +580,15 @@ def gh_api(method, path, payload=None, *, live=False):
 def _publish(z, kind, payload, approval_hash=None):
     """Jediné místo, kde platforma píše do GitHubu. Suchý běh = JSON soubor + ledger; živě jen s P0_GITHUB_PUBLISH=1 a GITHUB_TOKEN."""
     live = bool(z.get("live"))   # P4-2: ostrý běh zakázky → skutečný GitHub přes gateway (PAT jen v gateway); jinak mock-github / token z env
-    rec = {"kind": kind, "zakazka": z["id"], "repo": GH_REPO, "approval_hash": approval_hash, "payload": payload, "published": bool(GH_PUBLISH), "live": live}
+    repo = GH_REPO if kind == "deploy" else repo_of(z)   # P4-12a: artefakty do repa tenanta; P4-12b: workflow nasazení žije v repu platformy
+    rec = {"kind": kind, "zakazka": z["id"], "repo": repo, "approval_hash": approval_hash, "payload": payload, "published": bool(GH_PUBLISH), "live": live}
     os.makedirs(GH_DRYRUN_DIR, exist_ok=True)
     p = os.path.join(GH_DRYRUN_DIR, f"{z['id']}-{kind}.json")   # záznam payloadu v obou režimech (checky G1–G3 ho čtou; ostrý běh 2026-10-24 ho dřív nepsal → falešné FAIL)
     if not GH_PUBLISH:
         open(p, "w").write(json.dumps(rec, ensure_ascii=False, indent=1))
         ledger("PUBLISH_DRYRUN", zakazka=z["id"], publish_kind=kind, file=p, approval_hash=approval_hash)
         return {"dry_run": True, "file": p}
-    o, r = GH_REPO.split("/")
+    o, r = repo.split("/")
     g = lambda m, path, pl=None: gh_api(m, path, pl, live=live)
     if kind == "issue":
         res = g("POST", f"/repos/{o}/{r}/issues", {"title": payload["title"], "body": payload["body"], "labels": payload.get("labels", [])})
@@ -593,10 +606,15 @@ def _publish(z, kind, payload, approval_hash=None):
     elif kind == "merge":
         res = g("PUT", f"/repos/{o}/{r}/pulls/{payload['number']}/merge", {"merge_method": "merge", "commit_title": payload["title"]})
         out = {"merged": res.get("merged"), "sha": res.get("sha")}
+    elif kind == "deploy":
+        # P4-12b: workflow_dispatch deploy-zakazka.yml v repu platformy (GitHub → 204 bez těla); běh pak staví obraz ze zakazky/<id>/ repa tenanta
+        # (az acr build) a nasazuje do Azure Container Apps identitou OIDC environmentu dev – aplikace žádné cloudové právo nemá, jen spouští workflow.
+        g("POST", f"/repos/{o}/{r}/actions/workflows/{GH_DEPLOY_WORKFLOW}/dispatches", {"ref": GH_DEPLOY_REF, "inputs": {k: str(v) for k, v in payload["inputs"].items()}})
+        out = {"dispatched": True, "workflow": GH_DEPLOY_WORKFLOW, "ref": GH_DEPLOY_REF, "dispatched_at": time.time(), "inputs": payload["inputs"]}
     else:
         raise RuntimeError(f"neznámý druh publikace {kind}")
     open(p, "w").write(json.dumps(rec | {"response": out}, ensure_ascii=False, indent=1))
-    ledger("PUBLISHED", zakazka=z["id"], publish_kind=kind, approval_hash=approval_hash, live=live, **out)
+    ledger("PUBLISHED", zakazka=z["id"], publish_kind=kind, approval_hash=approval_hash, live=live, repo=repo, **out)
     return out
 
 
@@ -663,11 +681,79 @@ def executor(ctx, inp):
             os.makedirs(os.path.dirname(dst), exist_ok=True); shutil.copyfile(src, dst); applied.append(os.path.relpath(dst, target))
     if d["allow"] and action == "merge" and os.environ.get("P0_GITHUB_MODE") == "1" and inp.get("pr"):
         pub = inp.get("pr_publish") or {}
-        try: _publish(z, "merge", {"number": pub.get("number", 0), "title": f"{z['id']}: merge po schválení H4 (merge-executor)", "head": inp["pr"]["branch"]}, approval_hash=artifact_hash)
+        try: d = {**d, "merge_sha": (_publish(z, "merge", {"number": pub.get("number", 0), "title": f"{z['id']}: merge po schválení H4 (merge-executor)", "head": inp["pr"]["branch"]}, approval_hash=artifact_hash) or {}).get("sha")}   # P4-12b: sha merge commitu = vstup nasazení
         except Exception as e: d = {**d, "publish_error": _publish_failed(z, "merge", e, artifact_hash)["error"]}   # P4-3: rozhodnutí PDP platí, merge na GitHubu neprošel → bod publikace (orchestrátor), EXECUTED až po úspěšném opakování
+    if d["allow"] and action == "deploy":
+        d = {**d, "deploy": deploy_dispatch(z, inp, artifact_hash)}   # P4-12b: nasazení = workflow_dispatch v repu platformy (nebo přeskočeno – artefakt bez Dockerfile)
+        if d["deploy"].get("error"): d = {**d, "publish_error": d["deploy"]["error"]}
     if d["allow"] and not d.get("publish_error"):
-        ledger("EXECUTED", action=action, by=f"{action}-executor", zakazka=z["id"], artifact_hash=artifact_hash, applied=applied)
+        ledger("EXECUTED", action=action, by=f"{action}-executor", zakazka=z["id"], artifact_hash=artifact_hash, applied=applied, **({"deploy": d["deploy"]} if d.get("deploy") else {}))
     return d
+
+
+def deploy_dispatch(z, inp, artifact_hash):
+    """P4-12b: nasazení po H5. Nasaditelný artefakt = PR obsahuje Dockerfile v kořeni zakázky (zakazky/<id>/Dockerfile) – jinak DEPLOY_SKIPPED
+    (zakázka končí Dokonceno jako před P4-12). Jinak workflow_dispatch deploy-zakazka.yml v repu platformy se vstupy repo tenanta, id zakázky,
+    sha merge commitu, cesta aplikace a číslo issue (tam workflow napíše `DEPLOYED url=…` / `DEPLOY_FAILED …`). Vrací {dispatched|skipped|error}."""
+    pr = inp.get("pr") or {}; files = [str(f.get("path", "")) for f in pr.get("files", [])]
+    has_docker = any(x == "Dockerfile" or x == f"zakazky/{z['id']}/Dockerfile" for x in files)   # role píše relativně k zakazky/<id>/ (Dockerfile), nebo už s prefixem
+    if not (os.environ.get("P0_GITHUB_MODE") == "1" and GH_DEPLOY):
+        ledger("DEPLOY_SKIPPED", zakazka=z["id"], reason="deploy_disabled", artifact_hash=artifact_hash); return {"skipped": "deploy_disabled"}
+    if not has_docker:
+        ledger("DEPLOY_SKIPPED", zakazka=z["id"], reason="no_dockerfile", files=len(files), artifact_hash=artifact_hash); return {"skipped": "no_dockerfile"}
+    inputs = {"repo": repo_of(z), "zakazka": z["id"], "sha": inp.get("sha") or "", "app_path": f"zakazky/{z['id']}", "issue": str(inp.get("issue") or ""), "tenant": z.get("tenant") or os.environ.get("P0_TENANT", "acme")}
+    try:
+        out = _publish(z, "deploy", {"inputs": inputs}, approval_hash=artifact_hash)
+        ledger("DEPLOY_DISPATCHED", zakazka=z["id"], workflow=GH_DEPLOY_WORKFLOW, repo=GH_REPO, inputs=inputs, dry_run=bool(out.get("dry_run")), artifact_hash=artifact_hash)
+        return {"dispatched": True, "dispatched_at": out.get("dispatched_at") or time.time(), "inputs": inputs, "dry_run": bool(out.get("dry_run"))}
+    except Exception as e:
+        return {"error": _publish_failed(z, "deploy", e, artifact_hash)["error"], "inputs": inputs}
+
+
+_DEPLOYED_RE = re.compile(r"\bDEPLOYED\b(?P<kv>(?:\s+\w+=\S+)*)")
+_DEPLOY_FAILED_RE = re.compile(r"\bDEPLOY_FAILED\b(?P<rest>.*)")
+
+
+@rt.activity(name="deploy_status")
+def deploy_status(ctx, inp):
+    """P4-12b: jeden dotaz na stav nasazení (orchestrátor opakuje s timerem – aktivita nečeká). Běh workflow deploy-zakazka se hledá podle
+    run-name `deploy <zakazka>` mezi běhy workflow_dispatch vzniklými po odeslání; `completed` + `success` → z komentářů issue zakázky (repo
+    tenanta) poslední `DEPLOYED url=… image=…` (health check udělal workflow) → ledger DEPLOYED; jiný závěr → DEPLOY_FAILED. Vrací
+    {state: pending|success|failure, url, image, run_url, run_id, conclusion}."""
+    z, dep = inp["z"], inp["deploy"]; live = bool(z.get("live")); zid = z["id"]
+    if dep.get("dry_run"):   # suchý běh publikace: nic se neodeslalo → nasazení „hotovo“ bez URL (checky G1–G3 čtou payload)
+        ledger("DEPLOYED", zakazka=zid, url=None, run_url=None, dry_run=True); return {"state": "success", "url": None, "dry_run": True}
+    o, r = GH_REPO.split("/")
+    try:
+        runs = gh_api("GET", f"/repos/{o}/{r}/actions/workflows/{GH_DEPLOY_WORKFLOW}/runs?event=workflow_dispatch&per_page=30", live=live).get("workflow_runs") or []
+    except Exception as e:
+        ledger("DEPLOY_POLL_ERROR", zakazka=zid, error=f"{type(e).__name__}: {str(e)[:200]}"); return {"state": "pending", "error": f"{type(e).__name__}: {str(e)[:200]}"}
+    since = float(dep.get("dispatched_at") or 0) - 120
+    def created(run):
+        try: return datetime.fromisoformat(str(run.get("created_at", "")).replace("Z", "+00:00")).timestamp()
+        except Exception: return 0.0
+    want = f"deploy {zid}"   # run-name workflow (přesná shoda – `Z-1` nesmí chytit běh `Z-12`); opakování z bodu nasazeni vynechá předchozí (neúspěšný) běh
+    mine = [x for x in runs if want in (str(x.get("display_title") or "").strip(), str(x.get("name") or "").strip()) and created(x) >= since and x.get("id") != dep.get("exclude_run_id")]
+    if not mine: return {"state": "pending", "runs_seen": len(runs)}
+    run = sorted(mine, key=created)[-1]
+    if run.get("status") != "completed": return {"state": "pending", "run_id": run.get("id"), "run_url": run.get("html_url"), "status": run.get("status")}
+    res = {"run_id": run.get("id"), "run_url": run.get("html_url"), "conclusion": run.get("conclusion")}
+    issue = (dep.get("inputs") or {}).get("issue"); note = None
+    if str(issue or "").isdigit():
+        to, tr = repo_of(z).split("/")
+        try:
+            for c in reversed(gh_api("GET", f"/repos/{to}/{tr}/issues/{issue}/comments", live=live) or []):
+                m = _DEPLOYED_RE.search(str(c.get("body") or "")) or _DEPLOY_FAILED_RE.search(str(c.get("body") or ""))
+                if m: note = m; break
+        except Exception as e: res["comments_error"] = f"{type(e).__name__}: {str(e)[:160]}"
+    if run.get("conclusion") == "success":
+        kv = dict(x.split("=", 1) for x in (note.group("kv").split() if note and "kv" in note.groupdict() and note.group("kv") else []))
+        res.update({"state": "success", "url": kv.get("url"), "image": kv.get("image")})
+        ledger("DEPLOYED", zakazka=zid, url=res["url"], image=res.get("image"), run_url=res["run_url"], run_id=res["run_id"], repo=repo_of(z), app=f"zak-{zid.lower()}")
+    else:
+        res.update({"state": "failure", "error": (note.group("rest").strip()[:300] if note and "rest" in note.groupdict() else f"workflow {run.get('conclusion')}")})
+        ledger("DEPLOY_FAILED", zakazka=zid, conclusion=run.get("conclusion"), run_url=res["run_url"], run_id=res["run_id"], error=res["error"])
+    return res
 
 
 def zakazka_spend(zid):
@@ -718,8 +804,10 @@ def registry_zakazka(ctx, inp):
     try:
         import gateway_keys; src = gateway_keys.keys_source(z["id"])
     except Exception: src = None
-    ok = finops.registry_upsert(z["id"], tenant=z.get("tenant") or os.environ.get("P0_TENANT", "acme"), budget_usd=float(z.get("budget_usd") or BUDGET_USD), spent=fin, status=status, keys_source=src, key_hashes=hashes)   # P3-4: tenant zakázky, ne env
-    ledger("REGISTRY_ZAKAZKA", zakazka=z["id"], status=status, written=ok, spent_usd=(fin or {}).get("total_usd"), keys_source=src)
+    dep = inp.get("deploy") or {}
+    ok = finops.registry_upsert(z["id"], tenant=z.get("tenant") or os.environ.get("P0_TENANT", "acme"), budget_usd=float(z.get("budget_usd") or BUDGET_USD), spent=fin, status=status, keys_source=src, key_hashes=hashes,
+                                deploy={"url": dep.get("url"), "run": dep.get("run_url")} if dep.get("url") or dep.get("run_url") else None)   # P3-4: tenant zakázky, ne env; P4-12b: URL nasazení
+    ledger("REGISTRY_ZAKAZKA", zakazka=z["id"], status=status, written=ok, spent_usd=(fin or {}).get("total_usd"), keys_source=src, **({"deploy_url": dep.get("url")} if dep.get("url") else {}))
     if status in ("Dokonceno", "Zamitnuto", "BudgetExceeded"): registry_sync(z["id"], z.get("tenant") or os.environ.get("P0_TENANT", "acme"), status, later_s=(30, 120))   # P3-5 (O3e): útrata poslední role doběhne do gateway po konci
     return ok
 
@@ -962,6 +1050,7 @@ def create_zakazka(b: dict, *, by=None, channel="api", by_sub=None, subject=None
     z = {"id": b["id"], "poptavka": b["poptavka"], "tenant": tenant, "stopped": False, "hitl_timeout_s": b.get("hitl_timeout_s", HITL_TIMEOUT_S), "budget_timeout_s": b.get("budget_timeout_s", BUDGET_TIMEOUT_S),
          "budget_usd": float(b.get("budget_usd", ZAKAZKA_BUDGET_USD)), "by": by, "klasifikace": ({k: bool(kl.get(k)) for k in KLAS_KEYS} if kl is not None else None), "klasifikace_by": by if kl is not None else None, "klasifikace_sub": by_sub if kl is not None else None,
          "sla": sla, "contact": b.get("contact"), "memory_probe": b.get("memory_probe") if isinstance(b.get("memory_probe"), list) else None, "subject": subject,   # P2-6: strop zakázky (30d) = součet útraty klíčů; P3-5: memory_probe = dotazy sondy izolace paměti z podu role (harness O3a)
+         "deploy_timeout_s": float(b.get("deploy_timeout_s", os.environ.get("P0_DEPLOY_TIMEOUT_S", 900))), "deploy_poll_s": float(b.get("deploy_poll_s", os.environ.get("P0_DEPLOY_POLL_S", 30))),   # P4-12b: čekání na workflow nasazení (orchestrátor: timer + deploy_status)
          "live": bool(b.get("live"))}   # P4-2: ostrý běh – role na živém modelu (alias live-<model> v gateway), artefakty do skutečného GitHubu přes gateway; rozhodnutí zadavatele při založení, neměnné
     client().schedule_new_workflow(wf_versions.NAME, input=z, instance_id=z["id"])   # P3-6 E6: podle jména; verzi (latest) vybere runtime při prvním běhu a zapíše do historie instance
     ledger("ZAKAZKA_START", zakazka=z["id"], budget_usd=z["budget_usd"], tenant=tenant, by=by, channel=channel, poptavka=str(z["poptavka"])[:500], klasifikace=z["klasifikace"], sla=sla or None, wf_version=wf_versions.latest(rt), live=z["live"])
@@ -1196,17 +1285,18 @@ async def mandat_get(zid: str):
 
 
 @app.get("/_live/github")
-async def live_github(path: str = ""):
+async def live_github(path: str = "", tenant: str = ""):
     """P4-2 (předletová kontrola ostrého běhu, bez tajemství): GET repozitáře platformy přes gateway (github.platform.internal/api → api.github.com,
     PAT vkládá gateway). 200 = PAT z Key Vaultu platí; 401 „Bad credentials“ = zapojení (CONNECT, TLS, přepis, hlavička) funguje, jen PAT je
     výchozí/neplatný; cokoli jiného = chyba cesty. `path` mimo repozitář platformy (měření) musí gateway odmítnout (autorizace routy = PEP).
     Tělo odpovědi zkráceno, hlavičky se nevracejí."""
-    path = path or f"/repos/{GH_REPO}"
+    repo = repo_of({"tenant": tenant}) if tenant else GH_REPO   # P4-12a: `tenant` = předletová kontrola repozitáře tenanta (soukromé repo zákazníka: 200 = PAT ho vidí)
+    path = path or f"/repos/{repo}"
     try:
         r = gh_request("GET", path, live=True)
-        return {"ok": r.status_code == 200, "status": r.status_code, "wired": r.status_code in (200, 401), "path": path, "repo": GH_REPO, "via": GH_API_LIVE, "proxy": bool(GH_PROXY), "body": r.text[:160]}
+        return {"ok": r.status_code == 200, "status": r.status_code, "wired": r.status_code in (200, 401), "path": path, "repo": repo, "tenant": tenant or None, "via": GH_API_LIVE, "proxy": bool(GH_PROXY), "body": r.text[:160]}
     except Exception as e:
-        return {"ok": False, "status": None, "wired": False, "path": path, "repo": GH_REPO, "via": GH_API_LIVE, "proxy": bool(GH_PROXY), "error": f"{type(e).__name__}: {str(e)[:200]}"}
+        return {"ok": False, "status": None, "wired": False, "path": path, "repo": repo, "tenant": tenant or None, "via": GH_API_LIVE, "proxy": bool(GH_PROXY), "error": f"{type(e).__name__}: {str(e)[:200]}"}
 
 
 @app.post("/_gateway_keys/evict")

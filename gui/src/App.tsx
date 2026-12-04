@@ -134,7 +134,7 @@ function Threads({ user }: { user: User }) {
 }
 
 // --- karta zakázky ---------------------------------------------------------------------------------------------------------------
-const BOD_TITLE: Record<string, string> = { H1a: "Stanovisko právníka", H1: "Schválení zadání", H2: "Schválení návrhu (ADR)", H4: "Review před merge PR", H5: "Potvrzení nasazení", rozpocet: "Rozpočet vyčerpán", publikace: "Publikace selhala", role: "Běh role selhal" };
+const BOD_TITLE: Record<string, string> = { H1a: "Stanovisko právníka", H1: "Schválení zadání", H2: "Schválení návrhu (ADR)", H4: "Review před merge PR", H5: "Potvrzení nasazení", rozpocet: "Rozpočet vyčerpán", publikace: "Publikace selhala", role: "Běh role selhal", nasazeni: "Nasazení selhalo" };
 
 function Thread({ id, user }: { id: string; user: User }) {
   const initial = useMemo<StartOpts | undefined>(() => { const c = pendingCreate[id]; delete pendingCreate[id]; return c ? { messages: [{ id: crypto.randomUUID(), role: "user", content: c.poptavka }], forwardedProps: { ...(c.budget ? { budget_usd: c.budget } : {}), ...(c.klasifikace ? { klasifikace: c.klasifikace } : {}), ...(c.live ? { live: true } : {}) } } : undefined; }, [id]);
@@ -195,6 +195,7 @@ function Thread({ id, user }: { id: string; user: User }) {
             </Tile>
             {state.status === "RUNNING" && <Tile k="mandát" tone={mandatExpired ? "err" : "ok"}><MandatBadge m={state.mandat} testid="state-mandat" extra={{ "data-sub": state.mandat?.sub ?? "", "data-source": state.mandat?.source ?? "", "data-expires-in": String(state.mandat?.expires_in_s ?? "") }} /></Tile>}
             {state.wf_version && <Tile k="orchestrátor"><code data-testid="state-wf-version">{state.wf_version}</code></Tile>}
+            {state.deploy_url && <Tile k="nasazeno" tone="ok" span2><span><a href={state.deploy_url} target="_blank" rel="noreferrer" data-testid="state-deploy-url">{state.deploy_url}</a>{state.deploy_run && <> · <a href={state.deploy_run} target="_blank" rel="noreferrer" className="muted small" data-testid="state-deploy-run">běh workflow</a></>}</span></Tile>}
             <Tile k="tenant" tone="muted">{state.tenant}</Tile>
           </div>) : <Skeleton lines={2} />}
         {state?.status === "RUNNING" && user.tenant !== "platform" && (
@@ -279,7 +280,7 @@ function InterruptCard({ it, view, reason, setReason, budget, setBudget, kl, set
   const klas = selActivities(view).filter((a) => a.type === "klasifikace" && a.content.state === "done").pop();
   const tasks = bod === "H4" ? selReviewTasks(view) : [];
   const unresolved = tasks.filter((t) => t.unresolved);
-  const dangerous = bod === "rozpocet" || bod === "publikace" || bod === "role";
+  const dangerous = bod === "rozpocet" || bod === "publikace" || bod === "role" || bod === "nasazeni";
   return (
     <Card className={`irq stack ${bod === "rozpocet" ? "budget" : dangerous ? "danger" : ""}`} testid="interrupt" data-interrupt-id={it.id} data-kind="approval">
       <CardHeader><span className="eyebrow">Rozhodnutí člověka</span><h2><span data-testid="interrupt-bod">{bod}</span> · {BOD_TITLE[bod] ?? "Schválení"}</h2><Badge tone={dangerous ? "err" : "wait"} dot>čeká na vás</Badge>{timeout}</CardHeader>
@@ -321,6 +322,11 @@ function InterruptCard({ it, view, reason, setReason, budget, setBudget, kl, set
           <div><b>Běh role selhal</b> – role <code>{String(md.role ?? "?")}</code> (pokus {String(md.attempt ?? 1)}): <code data-testid="role-error">{String(md.error ?? "")}</code></div>
           <div className="muted small">Schválit = jeden opakovaný běh role (platí se znovu), Zamítnout = pozastavit zakázku. Nic se nepublikovalo, další role neběží.</div>
         </div>)}
+      {bod === "nasazeni" && (
+        <div className="inset" data-testid="deploy-box">
+          <div><b>Nasazení selhalo</b> – workflow deploy-zakazka{md.live ? " (ostrý běh)" : ""}: <code data-testid="deploy-error">{String(md.error ?? "")}</code>{md.run_url && <> · <a href={String(md.run_url)} target="_blank" rel="noreferrer" data-testid="deploy-run">běh workflow</a></>}</div>
+          <div className="muted small">Schválit = spustit workflow nasazení znovu (stejný merge, token H5 platí), Zamítnout = pozastavit zakázku. Merge zůstává; žádná aplikace není veřejně dostupná, dokud workflow nehlásí DEPLOYED.</div>
+        </div>)}
       {bod === "publikace" && (
         <div className="inset" data-testid="publish-box">
           <div><b>Publikace selhala</b> – {String(md.publish_kind ?? "?")} do GitHubu{md.live ? " (ostrý běh)" : ""}: <code data-testid="publish-error">{String(md.error ?? "")}</code></div>
@@ -341,7 +347,7 @@ function InterruptCard({ it, view, reason, setReason, budget, setBudget, kl, set
 }
 
 // --- časová osa: zprávy rolí (disclosure zvlášť), aktivity jako řádky klíč=hodnota, rozhodnutí lidí zvýrazněná -----------------------
-const ACT_LABEL: Record<string, string> = { hitl: "rozhodnutí člověka", approval: "schválení", dialog: "dialog", klasifikace: "klasifikace", sla: "SLA", budget: "rozpočet", budget_gate: "brána rozpočtu", pod: "sandbox", tool: "nástroj", handoff: "předání", published: "publikace", publish: "publikace", role: "role", executor: "executor", stop: "stop", channel: "kanál", task: "úkol", review: "review", mandat: "mandát", registry: "registr", notify: "oznámení", zakazka: "zakázka" };
+const ACT_LABEL: Record<string, string> = { hitl: "rozhodnutí člověka", approval: "schválení", dialog: "dialog", klasifikace: "klasifikace", sla: "SLA", budget: "rozpočet", budget_gate: "brána rozpočtu", pod: "sandbox", tool: "nástroj", handoff: "předání", published: "publikace", publish: "publikace", role: "role", executor: "executor", stop: "stop", channel: "kanál", task: "úkol", review: "review", mandat: "mandát", registry: "registr", notify: "oznámení", zakazka: "zakázka", deploy: "nasazení" };
 function Timeline({ view }: { view: ThreadView }) {
   const items = selTimeline(view); const decisions = selDecisions(view);
   if (!items.length) return view.run.status === "connecting" || view.run.status === "running" ? <Skeleton lines={4} /> : <p className="empty">zatím žádný průběh</p>;

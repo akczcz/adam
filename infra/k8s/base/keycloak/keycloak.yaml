@@ -21,7 +21,8 @@ stringData:   # P4-6: hesla lidí harnessu – jen kind (dev hodnota = jméno); 
   KC_HUMAN_PW_BEA: bea
   KC_HUMAN_PW_PLATFORM_ADMIN: platform-admin
   KC_HUMAN_PW_PROBE: probe
-  P0_HUMAN_PASSWORDS: '{"adam": "adam", "bea": "bea", "platform-admin": "platform-admin", "probe": "probe"}'
+  KC_HUMAN_PW_DEMO: demo   # P4-12a: člověk tenanta demo (scénář 6)
+  P0_HUMAN_PASSWORDS: '{"adam": "adam", "bea": "bea", "platform-admin": "platform-admin", "probe": "probe", "demo": "demo"}'
 ---
 apiVersion: v1
 kind: Service
@@ -63,6 +64,7 @@ spec:
         - {name: KC_HUMAN_PW_BEA, valueFrom: {secretKeyRef: {name: keycloak-humans, key: KC_HUMAN_PW_BEA, optional: true}}}
         - {name: KC_HUMAN_PW_PLATFORM_ADMIN, valueFrom: {secretKeyRef: {name: keycloak-humans, key: KC_HUMAN_PW_PLATFORM_ADMIN, optional: true}}}
         - {name: KC_HUMAN_PW_PROBE, valueFrom: {secretKeyRef: {name: keycloak-humans, key: KC_HUMAN_PW_PROBE, optional: true}}}
+        - {name: KC_HUMAN_PW_DEMO, valueFrom: {secretKeyRef: {name: keycloak-humans, key: KC_HUMAN_PW_DEMO, optional: true}}}   # P4-12a
         ports:
         - {containerPort: 8080, name: http}
         - {containerPort: 9000, name: mgmt}

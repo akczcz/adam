@@ -28,18 +28,32 @@ OUT = ROOT / "infra/k8s/rolegen"
 IMG = ROOT / "infra/images/roles"   # P2-2: Dockerfile + devcontainer.json + etc/platform per role (az acr build v images.yml)
 HEADER = "# GENEROVÁNO: python tools/rolegen/render_k8s.py z knowledge/organization/roles/*.yaml – neupravovat ručně (CI kontroluje `--check`).\n"
 LIVE_MODELS = ["claude-haiku-4-5", "claude-sonnet-4-5"]   # P4-2: aliasy live-<model> v gateway (ostrý upstream); P0_MODEL zakázky musí být z tohoto seznamu
-GITHUB_REPO = "akczcz/adam"                                # P4-2: jediný repozitář, kam smí routa github-api (== P0_GITHUB_REPO aplikace, infra/k8s/base/zakazka)
+DEPLOY_WORKFLOW = "deploy-zakazka.yml"                    # P4-12b: jediný workflow, který smí aplikace spustit (== P0_DEPLOY_WORKFLOW, infra/k8s/base/zakazka)
+GITHUB_REPO = "akczcz/adam"                                # P4-2: repozitář platformy (== P0_GITHUB_REPO aplikace, infra/k8s/base/zakazka) – vždy v autorizaci routy github-api; P4-12a: k němu sjednocení `github_repo` tenantů z tenants.yaml
 
 
-def github_egress(cfg):
+def github_repos(tenants):
+    """P4-12a: repozitáře, kam smí routa github-api = repo platformy + `github_repo` tenantů (tenants.yaml), bez duplicit, v pořadí."""
+    out = [GITHUB_REPO]
+    for t in tenants or []:
+        r = t.get("github_repo")
+        if r and r not in out: out.append(r)
+    return out
+
+
+def github_egress(cfg, repos=(GITHUB_REPO,)):
     """P4-2: GitHub API pro ostrý běh jen přes gateway – listener github.platform.internal (HTTPS, cert platformy) → routa /api/* → api.github.com
     s TLS k backendu; PAT vkládá gateway (backendAuth ze Secretu agentgateway-github-token, watched), aplikace žádný token nemá. Autorizace v gateway
-    = PEP: jen cesty repozitáře platformy a metody, které publikace potřebuje (issue, blob/tree/commit/ref, PR, merge). Pody rolí ji nepotřebují
+    = PEP: jen cesty povolených repozitářů (P4-12a: repo platformy + repozitáře tenantů) a metody, které publikace a nasazení potřebují (issue,
+    blob/tree/commit/ref, PR, merge; P4-12b workflow_dispatch a čtení běhů Actions v repu platformy). Pody rolí ji nepotřebují
     (PR vzniká z artefaktů přes data API aplikace), proto není v egress_allow rolí ani v srt."""
     tls = cfg["gateways"]["secure"]["listeners"][0]["tls"]
     cfg["gateways"]["secure"]["listeners"].insert(-1, {"name": "github", "hostname": "github.platform.internal", "protocol": "HTTPS", "tls": tls})   # před public-egress ('*')
+    paths = " || ".join(f'request.path == "/api/repos/{r}" || request.path.startsWith("/api/repos/{r}/") || request.path == "/repos/{r}" || request.path.startsWith("/repos/{r}/")' for r in repos)
+    # P4-12b: PAT má actions:write (dispatch workflow) – gateway pustí z Actions API jen dispatch deploy-zakazka.yml a čtení jeho běhů (riziko: spuštění libovolného workflow)
+    actions = f'!request.path.contains("/actions/") || request.path.endsWith("/actions/workflows/{DEPLOY_WORKFLOW}/dispatches") || request.path.endsWith("/actions/workflows/{DEPLOY_WORKFLOW}/runs") || (request.path.contains("/actions/runs/") && request.method == "GET")'
     cfg["routes"].append({"name": "github-api", "gateways": "secure/github", "matches": [{"path": {"pathPrefix": "/api"}}],
-                          "policies": {"authorization": {"rules": [{"allow": f'(request.path == "/api/repos/{GITHUB_REPO}" || request.path.startsWith("/api/repos/{GITHUB_REPO}/") || request.path == "/repos/{GITHUB_REPO}" || request.path.startsWith("/repos/{GITHUB_REPO}/")) && (request.method == "GET" || request.method == "POST" || request.method == "PATCH" || request.method == "PUT")'}]},   # repozitář sám (preflight GET /repos/<repo>) i cesty pod ním; cesta před i po přepisu prefixu (L1b běh 1: GET /repos/<repo> bez lomítka na konci odmítnut 403)
+                          "policies": {"authorization": {"rules": [{"allow": f'({paths}) && (request.method == "GET" || request.method == "POST" || request.method == "PATCH" || request.method == "PUT") && ({actions})'}]},   # repozitář sám (preflight GET /repos/<repo>) i cesty pod ním; cesta před i po přepisu prefixu (L1b běh 1: GET /repos/<repo> bez lomítka na konci odmítnut 403)
                                        "urlRewrite": {"path": {"prefix": "/"}, "authority": {"full": "api.github.com"}},
                                        "backendAuth": {"key": {"value": {"file": "/etc/platform-egress/github/token"}, "location": {"header": {"name": "Authorization", "prefix": "Bearer "}}}},
                                        "requestHeaderModifier": {"set": {"user-agent": "adam-platform-agentgateway"}}},
@@ -93,7 +107,7 @@ def render(tenant="acme"):
                          + [{"name": m, "provider": "anthropic", "params": {**mock, "model": m}} for m in LIVE_MODELS]
     cfg["llm"]["policies"] = {"apiKey": {"mode": "optional", "location": tpl["policies"]["apiKey"]["location"], "keys": []}}   # klíče doplní aplikace per zakázka
     cfg |= eg
-    github_egress(cfg)
+    github_egress(cfg, github_repos(tenants))   # P4-12a: repo platformy + repozitáře tenantů
     gw_cm = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "agentgateway-config"}, "data": {"config.yaml": yaml.safe_dump(cfg, sort_keys=False)}}
     # P3-2: SPIRE server smí atestovat sidecar agenta jen z SA role-<role> v namespacech tenantů (P3-6 E2: SA per role) (k8s_psat service_account_allow_list v base spire.yaml – řádek s markerem)
     spire_path = ROOT / "infra/k8s/base/spire/spire.yaml"; spire_src = spire_path.read_text()

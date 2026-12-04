@@ -208,6 +208,9 @@ def _p0_message(body: dict) -> dict | None:
         # zakázka P0-3: vytvoř roli SRE – mock vyjde z referenčního návrhu uvedeného v zadání („Referenční návrh: <cesta>“)
         ref = next((w.rstrip(".,") for w in prompt.split() if w.endswith("sre.yaml") and "/" in w and "roles/sre.yaml" != w), "")
         tu = (find("sandboxed_bash"), {"cmd": f'mkdir -p roles && cp "{ref}" roles/sre.yaml && python3 -c "import yaml,sys; d=yaml.safe_load(open(\'roles/sre.yaml\')); print(\'role=\'+d[\'role\'], \'bloky=\'+str(len(d)))" && echo "soubor roles/sre.yaml zapsan"'})
+    elif last.endswith("search_memory") and find("sandboxed_bash") and "[TEST-DEPLOY" in prompt:
+        # P4-12b měření: nasaditelný artefakt = Dockerfile v kořeni zakázky (+ minimální aplikace s /health na portu 8080) → executor po H5 spustí workflow nasazení
+        tu = (find("sandboxed_bash"), {"cmd": 'printf "# Zakázka (test nasazení)\n\nMinimální webová aplikace s /health; nasazení po H5 přes workflow deploy-zakazka (P4-12b).\n" > NOTES.md && printf "from http.server import BaseHTTPRequestHandler, HTTPServer\nclass H(BaseHTTPRequestHandler):\n    def do_GET(self):\n        self.send_response(200); self.end_headers(); self.wfile.write(b\"ok\")\nHTTPServer((\"0.0.0.0\", 8080), H).serve_forever()\n" > app.py && printf "FROM python:3.12-slim\nWORKDIR /app\nCOPY app.py .\nUSER 65532\nEXPOSE 8080\nCMD [\"python\", \"app.py\"]\n" > Dockerfile && echo "NOTES.md app.py Dockerfile zapsany"'})
     elif last.endswith("search_memory") and find("sandboxed_bash") and "NOTES.md" in prompt:
         tu = (find("sandboxed_bash"), {"cmd": 'printf "# Zakázka P0-4\n\nTato zakázka ověřila publikaci artefaktů platformy do GitHubu: zadání jako issue po H1, větev a PR po implementaci, merge jen přes merge-executor po H4.\n" > NOTES.md && echo "NOTES.md zapsan"'})
     elif last.endswith("search_memory") and find("sandboxed_bash"):

@@ -37,8 +37,8 @@ CTX: dict = {}   # dodá app.py: ledger, read_ledger, wf_state, create, approve,
 THREAD_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{2,39}$")
 MIN_REASON = 10   # org.approvals CHECK (length(reason) >= 10) – proti automation bias (metriky.md T6)
 RUN_MAX_S = float(os.environ.get("P0_AGUI_RUN_MAX_S", "1800"))
-BOD_PROCESS = {"H1": "P1", "H1a": "P1", "H2": "P2", "H4": "P4", "H5": "P5", "rozpocet": "X2", "klasifikace": "P1a", "dialog": "P1", "publikace": "N3", "role": "X1"}
-BOD_ACTION = {"H1": "zadani.accept", "H1a": "pravnik.stanovisko", "H2": "navrh.accept", "H4": "pr.merge", "H5": "deploy.apply", "rozpocet": "budget.raise", "klasifikace": "zadani.classify", "publikace": "publish.retry", "role": "role.retry"}   # P4-3: publikace selhala – schválení = opakovat; 2026-11-19: role selhala – schválení = opakovat běh
+BOD_PROCESS = {"H1": "P1", "H1a": "P1", "H2": "P2", "H4": "P4", "H5": "P5", "rozpocet": "X2", "klasifikace": "P1a", "dialog": "P1", "publikace": "N3", "role": "X1", "nasazeni": "P5"}   # P4-12b: nasazeni = P5 Nasazení (opakování workflow)
+BOD_ACTION = {"H1": "zadani.accept", "H1a": "pravnik.stanovisko", "H2": "navrh.accept", "H4": "pr.merge", "H5": "deploy.apply", "rozpocet": "budget.raise", "klasifikace": "zadani.classify", "publikace": "publish.retry", "role": "role.retry", "nasazeni": "deploy.retry"}   # P4-12b: nasazení selhalo – schválení = opakovat dispatch; P4-3: publikace selhala – schválení = opakovat; 2026-11-19: role selhala – schválení = opakovat běh
 WAIT_EVENTS = ("HITL_WAIT", "DIALOG_WAIT", "KLASIFIKACE_WAIT")   # P3-4: + dotazník klasifikační brány (interrupt reason=klasifikace)
 ARTIFACT_FILE = {"account": "artifacts/zadani.md", "architekt": "artifacts/adr.md", "reviewer": "artifacts/review.md"}
 
@@ -181,11 +181,13 @@ def state_of(zid, entries):
         if e.get("kind") == "MANDAT" and e.get("state") in ("used", "missing") and e.get("role"): roles_mandat[e["role"]] = {"sub": e.get("sub") if e["state"] == "used" else None, "name": _NAMES.get(e.get("sub") or "", e.get("sub")) if e["state"] == "used" else None, "source": e.get("source")}
     mandat = ({"sub": mand.get("sub"), "name": _NAMES.get(mand.get("sub") or "", mand.get("sub")), "exp": mand.get("exp"), "by": mand.get("by"), "source": mand.get("source"), "auto": mand.get("auto"),
                "expired": not mand.get("exp") or float(mand["exp"]) <= now + 20, "expires_in_s": round(float(mand["exp"]) - now) if mand.get("exp") else None} if mand else None)
+    depl = next((e for e in reversed(entries) if e.get("kind") == "DEPLOYED" and e.get("url")), None)   # P4-12b: nasazená aplikace (URL z workflow deploy-zakazka)
     stalled = st.get("status") == "STALLED"   # P3-6 E13: verze orchestrátoru instance není v běžící aplikaci (Dapr VERSION_NAME_MISMATCH) – nic se neztratilo, čeká na nasazení
     return {"id": zid, "tenant": start.get("tenant") or os.environ.get("P0_TENANT", "acme"), "status": st.get("status"), "stav": "zaseknuto – chybí verze orchestrátoru" if stalled else (out.get("stav") or ("čeká na " + w["bod"] if w else ("běží" if st.get("status") == "RUNNING" else st.get("status")))),
             "bod": w.get("bod") if w else out.get("bod"), "budget_usd": (cap or start).get("budget_usd"), "spent_usd": bud.get("spent_usd"), "roles": roles, "started": start.get("ts"), "poptavka": start.get("poptavka"),
             "profile": kl.get("profile"), "sensitivity": kl.get("sensitivity"), "sla_breaches": [e.get("bod") for e in sla], "wf_version": start.get("wf_version"),
             "mandat": mandat, "roles_mandat": roles_mandat, "live": bool(start.get("live")),   # P4-2: ostrý běh (živý model, skutečný GitHub)
+            "deploy_url": (depl or {}).get("url") or out.get("deploy_url"), "deploy_run": (depl or {}).get("run_url") or out.get("deploy_run"), "deploy_skipped": out.get("deploy_skipped"),   # P4-12b
             "stalled": ({"wf_version": start.get("wf_version"), "hint": f"instance běží na verzi orchestrátoru {start.get('wf_version') or '?'}, kterou nasazená aplikace neregistruje – nic se neztratilo; pokračuje po nasazení obrazu se snímkem wf_versions/zakazka_{start.get('wf_version') or '?'}.py"} if stalled else None)}
 
 
@@ -272,12 +274,17 @@ def events_for(zid, entries, start_idx=0, subagents=None):
             sub = subagents.get(role) or f"{zid}:{role}:{i}"
             if e.get("error"): ev.append(SubagentErrorEvent(type=EventType.SUBAGENT_ERROR, subagent_run_id=sub, message=str(e.get("error"))[:300], timestamp=int(e.get("ts", 0) * 1000)))
             else: ev.append(SubagentFinishedEvent(type=EventType.SUBAGENT_FINISHED, subagent_run_id=sub, outcome=SubagentFinishedSuccessOutcome(type="success"), result={"role": role, "cost_usd": e.get("cost_usd"), "tool_uses": e.get("tool_uses"), "via": e.get("via"), "num_turns": e.get("num_turns")}, timestamp=int(e.get("ts", 0) * 1000)))
-        elif k == "PUBLISHED": act(i, "published", {"kind": e.get("publish_kind"), "number": e.get("number"), "url": e.get("url"), "mode": e.get("mode")})
+        elif k == "PUBLISHED": act(i, "published", {"kind": e.get("publish_kind"), "number": e.get("number"), "url": e.get("url"), "mode": e.get("mode"), "repo": e.get("repo")})   # P4-12a: repozitář tenanta
+        elif k == "DEPLOY_DISPATCHED": act(i, "deploy", {"state": "dispatched", "workflow": e.get("workflow"), "repo": (e.get("inputs") or {}).get("repo"), "sha": (e.get("inputs") or {}).get("sha"), "dry_run": e.get("dry_run")})   # P4-12b
+        elif k == "DEPLOYED": act(i, "deploy", {"state": "deployed", "url": e.get("url"), "image": e.get("image"), "run_url": e.get("run_url"), "app": e.get("app"), "dry_run": e.get("dry_run")})
+        elif k == "DEPLOY_SKIPPED": act(i, "deploy", {"state": "skipped", "reason": e.get("reason")})
+        elif k == "DEPLOY_FAILED": act(i, "deploy", {"state": "failed", "error": e.get("error"), "run_url": e.get("run_url"), "conclusion": e.get("conclusion")})
         elif k == "NOTIFY":
             evn = e.get("event")
             if evn == "BUDGET_RAISED": act(i, "budget", {"state": "raised", "role": e.get("role"), "budget_usd": e.get("budget_usd"), "by": e.get("by"), "gateway_keys": (e.get("gateway") or {}).get("keys"), "propagation_s": ((e.get("gateway") or {}).get("propagation") or {}).get("s")})   # P3-6 E3
             elif evn == "PUBLISH_FAILED": act(i, "publish", {"state": "failed", "kind": e.get("publish_kind"), "error": e.get("error"), "live": e.get("live"), "bod": "publikace"})   # P4-3: selhání publikace ven → bod publikace
             elif evn == "ROLE_FAILED": act(i, "role", {"state": "failed", "role": e.get("role"), "error": e.get("error"), "attempt": e.get("attempt"), "bod": "role"})   # 2026-11-19: chybný běh role → bod role
+            elif evn in ("DEPLOY_FAILED", "DEPLOY_TIMEOUT"): act(i, "deploy", {"state": evn[7:].lower(), "error": e.get("error"), "run_url": e.get("run_url"), "conclusion": e.get("conclusion"), "timeout_s": e.get("timeout_s"), "bod": "nasazeni"})   # P4-12b: nasazení selhalo → bod nasazeni
             elif evn == "TASK_START": act(i, "task", {"state": "start", "n": e.get("n"), "total": e.get("total"), "nazev": e.get("nazev")})   # P4-11: úkol z plánu ADR
             elif evn == "REVIEW_LOOP": act(i, "review", {"state": "changes_requested", "task": e.get("task"), "round": e.get("round"), "review": e.get("review")})   # P4-11: smyčka Review → Implementace
             elif evn == "REVIEW_UNRESOLVED": act(i, "review", {"state": "unresolved", "task": e.get("task"), "rounds": e.get("rounds"), "verdict": e.get("verdict")})
@@ -402,12 +409,14 @@ async def run(req: Request):
                     bud = next((e for e in reversed(ents) if e.get("kind") in ("BUDGET_GATE", "BUDGET_EXCEEDED", "BUDGET")), {}) if w["bod"] == "rozpocet" else {}
                     pf = next((e for e in reversed(ents) if e.get("kind") == "NOTIFY" and e.get("event") == "PUBLISH_FAILED"), {}) if w["bod"] == "publikace" else {}   # P4-3
                     rf = next((e for e in reversed(ents) if e.get("kind") == "NOTIFY" and e.get("event") == "ROLE_FAILED"), {}) if w["bod"] == "role" else {}   # 2026-11-19
-                    itr = Interrupt(id=interrupt_id(w), reason="approval", message=f"Publikace ({pf.get('publish_kind')}) do GitHubu selhala – schválení = opakovat, zamítnutí = pozastavit (T6)" if w["bod"] == "publikace" else f"Běh role {rf.get('role')} selhal – schválení = jeden opakovaný běh, zamítnutí = pozastavit (T6)" if w["bod"] == "role" else f"Schválení {w['bod']} – rozhodněte s důvodem (T6)", expires_at=exp,
+                    df = next((e for e in reversed(ents) if e.get("kind") == "NOTIFY" and e.get("event") == "DEPLOY_FAILED"), {}) if w["bod"] == "nasazeni" else {}   # P4-12b
+                    itr = Interrupt(id=interrupt_id(w), reason="approval", message=f"Publikace ({pf.get('publish_kind')}) do GitHubu selhala – schválení = opakovat, zamítnutí = pozastavit (T6)" if w["bod"] == "publikace" else f"Běh role {rf.get('role')} selhal – schválení = jeden opakovaný běh, zamítnutí = pozastavit (T6)" if w["bod"] == "role" else "Nasazení do Azure selhalo – schválení = spustit workflow nasazení znovu, zamítnutí = pozastavit (T6)" if w["bod"] == "nasazeni" else f"Schválení {w['bod']} – rozhodněte s důvodem (T6)", expires_at=exp,
                                     response_schema={"type": "object", "required": ["decision", "reason"], "properties": {"decision": {"enum": ["approve", "reject"]}, "reason": {"type": "string", "minLength": MIN_REASON}, **({"budget_usd": {"type": "number", "exclusiveMinimum": 0}} if w["bod"] == "rozpocet" else {})}},
                                     metadata={"bod": w["bod"], "artifact_hash": w.get("artifact_hash"), "artifact": art.get("artifact"), "from": art.get("frm"), "action": BOD_ACTION.get(w["bod"], w["bod"]), "process": BOD_PROCESS.get(w["bod"]),
                                               **({"role": exc.get("role") or w.get("artifact_hash"), "source": exc.get("source"), "limit_usd": bud.get("limit_usd"), "spent_usd": bud.get("spent_usd")} if w["bod"] == "rozpocet" else {}),
                                               **({"publish_kind": pf.get("publish_kind"), "error": pf.get("error"), "live": pf.get("live")} if w["bod"] == "publikace" else {}),
                                               **({"role": rf.get("role"), "error": rf.get("error"), "attempt": rf.get("attempt")} if w["bod"] == "role" else {}),
+                                              **({"error": df.get("error"), "run_url": df.get("run_url"), "conclusion": df.get("conclusion"), "live": df.get("live")} if w["bod"] == "nasazeni" else {}),
                                               **({"verdict": art.get("verdict"), "pr_url": next((e.get("url") for e in reversed(ents) if e.get("kind") == "PUBLISHED" and e.get("publish_kind") == "pull_request"), None)} if w["bod"] == "H4" else {})})   # 2026-11-19 (Z-11192236): verdikt Reviewera a odkaz na PR přímo v kartě H4
                 yield enc.encode(RunFinishedEvent(type=EventType.RUN_FINISHED, thread_id=zid, run_id=run_id, outcome=RunFinishedInterruptOutcome(type="interrupt", interrupts=[itr]), result=state_of(zid, ents)))
                 return
