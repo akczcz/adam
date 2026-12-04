@@ -732,7 +732,8 @@ def deploy_status(ctx, inp):
     def created(run):
         try: return datetime.fromisoformat(str(run.get("created_at", "")).replace("Z", "+00:00")).timestamp()
         except Exception: return 0.0
-    mine = [x for x in runs if zid in str(x.get("display_title") or x.get("name") or "") and created(x) >= since]
+    want = f"deploy {zid}"   # run-name workflow (přesná shoda – `Z-1` nesmí chytit běh `Z-12`); opakování z bodu nasazeni vynechá předchozí (neúspěšný) běh
+    mine = [x for x in runs if want in (str(x.get("display_title") or "").strip(), str(x.get("name") or "").strip()) and created(x) >= since and x.get("id") != dep.get("exclude_run_id")]
     if not mine: return {"state": "pending", "runs_seen": len(runs)}
     run = sorted(mine, key=created)[-1]
     if run.get("status") != "completed": return {"state": "pending", "run_id": run.get("id"), "run_url": run.get("html_url"), "status": run.get("status")}

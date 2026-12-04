@@ -243,18 +243,19 @@ def wait_deploy(ctx: wf.DaprWorkflowContext, z, pr, d, dep_in):
     selhal (GitHub 401/404/výpadek) nebo běh skončil jinak než success, nebo nepřišel do deploy_timeout_s → notify DEPLOY_FAILED + bod `nasazeni`;
     schválení = executor znovu (týž token H5), zamítnutí/timeout bodu = None (Pozastaveno). Přeskočené nasazení (bez Dockerfile) = {} (Dokonceno
     bez URL). Úspěch = {url, image, run_url, run_id}. Deterministické: čas jen z timerů a počtu pokusů (ne z hodin)."""
-    poll_s = float(z.get("deploy_poll_s") or 30); max_polls = max(1, int(float(z.get("deploy_timeout_s") or 900) // poll_s))
+    poll_s = float(z.get("deploy_poll_s") or 30); max_polls = max(1, int(float(z.get("deploy_timeout_s") or 900) // poll_s)); prev_run = None
     while True:
         dep = d.get("deploy") or {}
         if dep.get("skipped"): return {}
         st = {"state": "failure", "error": d.get("publish_error") or dep.get("error") or "dispatch selhal"}
         if dep.get("dispatched"):
             for i in range(max_polls + 1):
-                st = yield ctx.call_activity("deploy_status", input={"z": z, "deploy": dep})
+                st = yield ctx.call_activity("deploy_status", input={"z": z, "deploy": {**dep, "exclude_run_id": prev_run}})   # opakování: předchozí (neúspěšný) běh se nesmí vrátit jako výsledek nového dispatche
                 if st.get("state") != "pending": break
                 if i < max_polls: yield ctx.create_timer(timedelta(seconds=poll_s))
             if st.get("state") == "pending": st = {**st, "state": "failure", "error": f"workflow nasazení nedoběhl do {int(max_polls * poll_s)} s"}; yield ctx.call_activity("notify", input={"event": "DEPLOY_TIMEOUT", "zakazka": z["id"], "timeout_s": max_polls * poll_s, "run_url": st.get("run_url")})
         if st.get("state") == "success": return st
+        prev_run = st.get("run_id") or prev_run
         yield ctx.call_activity("notify", input={"event": "DEPLOY_FAILED", "bod": "nasazeni", "zakazka": z["id"], "error": str(st.get("error") or "")[:300], "run_url": st.get("run_url"), "conclusion": st.get("conclusion"), "live": bool(z.get("live")), "artifact_hash": pr["hash"]})
         if not (yield from hitl(ctx, z, "nasazeni", pr["hash"])): return None
         d = yield ctx.call_activity("executor", input=dep_in)   # opakování: PDP znovu s tokenem H5, nový dispatch
