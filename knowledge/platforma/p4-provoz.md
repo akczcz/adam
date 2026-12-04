@@ -23,7 +23,7 @@ z [p3-zakaznik.md](p3-zakaznik.md) „Co zůstává zjednodušené i v P3“. Po
 | **P4-9** Rotace admina Postgresu | heslo admina Flexible Serveru jako provozní postup: ARM PATCH (identita Actions) → nová verze v Key Vaultu → ESO → nové pody Keycloaku, gateway a aplikace; poslední „ruční postup“ z tabulky P4-7 | ✅ 2026-11-05 AKS 98/98 PASS + 22 INFO, 2 běhy |
 | **P4-10** Pojmenovaný tunnel + Cloudflare Access | stálá adresa GUI (`platform.<doména>`; do 2026-11-24 `platforma.`), Access před hostname (e-mail OTP pro lidi, service token pro harness/operátora), origin ověřuje Access JWT (obrana při obejití Cloudflare); quick tunnel zůstává pro měření bez účtu | ✅ 2026-11-06 AKS 100/100 PASS + 23 INFO, 3 běhy – nasazeno na `platforma.autonomous.place` (workflow `cloudflare`), N3a/N3b PASS proti skutečnému Access; nález L2b (re-registrace klíčů gateway) opraven |
 | **P4-11** Úkoly z plánu ADR + smyčka Review → Implementace | Architekt zapíše plán strojově (`artifacts/ukoly.json`, 1–4 úkoly), Vývojář běží per úkol, Reviewer per úkol a kolo (≤ 2), `changes_requested` → oprava podle review; PR jednou po review všech úkolů; nevyřešený verdikt vidí člověk v H4 | ✅ 2026-11-20 AKS 101/101 PASS + 24 INFO + 1 SKIP, 2 běhy – V2a/V2b PASS (2 úkoly, smyčka `changes_requested` → oprava → `ok`, PR jednou); nález: L1c s ostrými tajemstvími v Key Vaultu = SKIP |
-| **P4-12** Repozitář per tenant + nasazení zakázky do Azure po H5 | (a) zakázka zákazníka nesmí do veřejného `akczcz/adam`: tenant v `tenants.yaml` nese `github_repo` (soukromé repo pod `akczcz`), rolegen z toho generuje autorizaci routy gateway, aplikace publikuje do repa tenanta; (b) H5 dnes = jen rozhodnutí PDP (`deploy` executor nic nenasadí, dogfooding deploy = merge); executor po H5 spustí GitHub Actions `deploy-zakazka` (`workflow_dispatch` přes routu `github.platform.internal`), ten postaví obraz ze `zakazky/<id>/` v ACR a nasadí Azure Container Apps; URL a stav zpět do ledgeru (`DEPLOYED`) a na kartu zakázky; selhání = bod `nasazeni` (opakovat / pozastavit) | 🟡 implementováno 2026-12-04 (kód, mock GitHub Actions, workflow `deploy-zakazka.yml`, Terraform ACA, harness `--step p4-12`), **neměřeno** – čeká na merge, `infra.yml` a `measure e2e=p4-12`; předpoklad eval scénáře 6 (demo pro holdingového zákazníka 2026-12-11) |
+| **P4-12** Repozitář per tenant + nasazení zakázky do Azure po H5 | (a) zakázka zákazníka nesmí do veřejného `akczcz/adam`: tenant v `tenants.yaml` nese `github_repo` (soukromé repo pod `akczcz`), rolegen z toho generuje autorizaci routy gateway, aplikace publikuje do repa tenanta; (b) H5 dnes = jen rozhodnutí PDP (`deploy` executor nic nenasadí, dogfooding deploy = merge); executor po H5 spustí GitHub Actions `deploy-zakazka` (`workflow_dispatch` přes routu `github.platform.internal`), ten postaví obraz ze `zakazky/<id>/` v ACR a nasadí Azure Container Apps; URL a stav zpět do ledgeru (`DEPLOYED`) a na kartu zakázky; selhání = bod `nasazeni` (opakovat / pozastavit) | ✅ **změřeno 2026-12-04** (`measure e2e=p4-12`: 107 PASS / 0 FAIL / 25 INFO / 1 SKIP, N5a–c + N4a–c nad mock GitHub Actions, run 47247027958); Terraform ACA nasazen (`cae-platform-dev`, `id-zakazky-deploy-akcz`, Log Analytics), PAT platí pro obě repa (preflight `live-sync` 200/200); **ostré nasazení do ACA neověřeno** – změří eval scénář 6 (demo pro holdingového zákazníka 2026-12-11) |
 | kandidát | mTLS mesh uvnitř clusteru (zbytek plaintextu mezi službami) | ⬜ |
 | kandidát | realm per tenant (vlastní IdP federace zákazníka) | ⬜ |
 | kandidát | SLA reporting (smluvní pohled místo timerů) | ⬜ |
@@ -560,7 +560,7 @@ Návrh mechanismu (A):
 | Hranice | nasazená aplikace je **veřejná bez autentizace** (demo bez dat); scénář 6 to vyžaduje – pro ostrý provoz by vstup šel přes Cloudflare Access nebo ACA built-in auth (Entra); Dockerfile Vývojáře běží jako non-root, obraz z ACR, bez tajemství |
 | Orchestrátor | změna `zakazka_wf.py` (nová verze, Dapr named versioning E6): H5 → `executor(deploy)` → `wait_deploy` (poll aktivita) → `nasazeni` bod; starší instance běží na své verzi |
 
-**Stav implementace 2026-12-04 (neměřeno):**
+**Stav implementace 2026-12-04 (změřeno `p4-12` – výsledek níže):**
 
 | Část | Co je v kódu |
 |---|---|
@@ -573,6 +573,8 @@ nesmí – 403 `Resource not accessible by integration`, 2026-12-04); fine-grain
 providerů `Microsoft.App` a `Microsoft.OperationalInsights` v předplatném (identita Actions je jen Contributor na RG, `azure-oidc.sh` je má
 v seznamu); po merge **nejdřív `infra.yml`** (Terraform: ACA prostředí, identita, secret `kc-user-demo-password`) a teprve pak Flux/ESO –
 jinak ExternalSecret `keycloak-humans` nenajde klíč `demo` a Secret se neobnoví.
+**Stav prerekvizit 2026-12-04:** vše hotovo – repo založeno (Adam), PAT v Key Vaultu (nová verze `github-token`), providery zaregistrovány,
+`infra.yml` apply prošel (po třech opravách, viz výsledek měření), `live-sync` → preflight `github ok=True` i `github?tenant=demo ok=True`.
 
 Varianta pro později: workflow přímo v repu tenanta s vlastní federovanou identitou (`azure-oidc.sh` přidá subjekt repa) – zákazník pak
 nasazení vlastní; v0 ne (další identita a Terraform před demem).
@@ -582,7 +584,31 @@ Měření `--step p4-12` = p4-11 + **N5a–c** (repo per tenant) + **N4a–c** n
 N4c mock run `failure` → bod `nasazeni` v GUI (opakovat → `DEPLOYED`; pozastavit → `Pozastaveno`), PDP bez approval tokenu → `EXECUTOR_REFUSED`.
 Ostré nasazení do ACA změří až eval scénář 6 (N4d ručně: URL 200, obraz v ACR s tagem merge SHA, komentář na issue).
 
-Časový plán k demu 2026-12-11: P4-12a (tenant, rolegen, aplikace) + P4-12b kód + mock měření do 2026-12-05, repo + Terraform ACA + PAT 2026-12-08, ostrý běh scénáře 6 2026-12-08/09,
+**Výsledek měření 2026-12-04 (run 47247027958, `measure e2e=p4-12`, s1=false, stop=true):** `{'PASS': 107, 'FAIL': 0, 'INFO': 25, 'SKIP': 1}`
+(SKIP = L1c ostrá zakázka z GUI, protože Key Vault drží ostré klíče – záměrně se neplatí). Krok e2e 1 h 56 min, N4/N5 547 s (zakázky `P31-020445-n4`,
+`P31-020445-FAILDEPLOY`); cluster po měření zastaven (AKS + PG).
+
+| Kontrola | Výsledek |
+|---|---|
+| N5a repo per tenant | issue, PR i merge zakázky tenanta `demo` v `akczcz/demo-ai-inventura`, dispatch nasazení v `akczcz/adam`; ledger `PUBLISHED` nese repo |
+| N5b konfigurace z Gitu | `tenants.json` `github_repo` (acme = repo platformy, demo = repo zákazníka, beta/platform bez), gateway povoluje jen sjednocení obou repozitářů (`akczcz/jiny-repo` ne), `org.tenants.github_repo` synchronizováno |
+| N5c preflight repa tenanta | `GET /repos/akczcz/demo-ai-inventura` přes gateway s PAT z Key Vaultu → 200 (ostrý PAT pokrývá soukromé repo zákazníka) |
+| N4a dispatch po H5 | `workflow_dispatch deploy-zakazka.yml@main` se vstupy repo tenanta, merge SHA, `zakazky/<id>`, číslo issue, tenant; jen s `Dockerfile`; aplikace bez cloudového práva |
+| N4b výsledek nasazení | timer `deploy_status` → run `success` → z komentáře issue `DEPLOYED url= image= run=` → ledger, výstup `deploy_url`/`deploy_run`, `org.zakazky.deploy_url`, dlaždice „nasazeno“ v GUI; Dokonceno |
+| N4c selhání nasazení | první dispatch `failure` → `DEPLOY_FAILED` + NOTIFY → bod `nasazeni` (karta s chybou a odkazem na běh) → schválení `deploy.retry` (org.approvals) → druhý dispatch `success` → Dokonceno s URL |
+
+Nálezy z cesty k měření (provoz, ne kód zakázky):
+
+| Nález | Co se stalo | Řešení |
+|---|---|---|
+| GitHub nedoručil push event | po merge PR #82 (00:54 UTC) vznikl jen `PullRequestEvent merged`, `PushEvent` na `main` přišel až v 01:04 → `infra.yml`/`images.yml` se spustily s 10 min zpožděním; API mezitím vracelo 502 | ručně `workflow_dispatch`; běhy sdílejí concurrency `terraform-platform-dev`, takže se nepřebily |
+| `terraform fmt -check` | komentáře za `output` bloky zarovnány jinak než `fmt` | komentář na vlastní řádek (PR #83); `fmt` před commitem |
+| azurerm 5: ACA prostředí | `log_analytics_workspace_id` vyžaduje `logs_destination = "log-analytics"` | doplněno (PR #84) |
+| Key Vault `content_type` ≤ 255 znaků | popis PAT měl 256 → `BadParameter`; apply vytvořil novou verzi tajemství, hodnota (ostrý PAT) zůstala – preflight 200 | zkráceno (PR #84) |
+| pool `kata` při zastaveném clusteru | Azure doplňuje `upgrade_settings` (max_surge 10 %), Terraform ho chtěl odebrat → `OperationNotAllowed` | `ignore_changes = [node_count, upgrade_settings]` (PR #84); apply tak nevyžaduje běžící cluster |
+| předletová kontrola | `status`/`live-sync` ověřovaly PAT jen pro repo platformy | přidáno `github?tenant=demo` (PR #84) |
+
+Časový plán k demu 2026-12-11: ~~P4-12a + P4-12b kód + mock měření do 2026-12-05, repo + Terraform ACA + PAT 2026-12-08~~ **hotovo 2026-12-04**; ostrý běh scénáře 6 2026-12-08/09 (nebo dříve na Adamův pokyn),
 záznam `promo` 2026-12-10. Pokud N4 nebo ACA neprojde, demo běží bez nasazení (scénář jako 1–5: PR a GUI) – rozhodnout nejpozději 2026-12-09.
 
 ## Rizika
@@ -605,6 +631,7 @@ záznam `promo` 2026-12-10. Pokud N4 nebo ACA neprojde, demo běží bez nasazen
 | Tokeny v souboru aplikace | krátkodobé (30 min), 0600, tytéž tokeny jsou v historii workflow v Postgresu; úklid po 30 dnech |
 
 ## Changelog
+- 2026-12-04 (noc): **P4-12 změřeno** – `measure e2e=p4-12` 107/0/25/1 (N5a–c repo per tenant, N4a–c nasazení po H5 nad mock GitHub Actions, run 47247027958); Terraform ACA nasazen (`cae-platform-dev`, identita AcrPull, Log Analytics, `kc-user-demo-password`), PAT pro obě repa ověřen přes gateway (200). Cesta: GitHub doručil push event po merge s 10 min zpožděním (ruční dispatch), tři opravy Terraformu (`fmt`, `logs_destination`, `content_type` ≤ 255, `ignore_changes upgrade_settings` poolu kata – PR #83, #84). Ostré nasazení do ACA zatím neběželo (scénář 6).
 - 2026-12-04 (večer): **P4-12 implementováno, neměřeno** – repozitář per tenant (`tenants.yaml` `github_repo`, tenant `demo`, sjednocená autorizace routy gateway, `repo_of` v aplikaci) a nasazení po H5 (executor → `workflow_dispatch` `deploy-zakazka.yml` → ACR + Azure Container Apps, `deploy_status` timerem, bod `nasazeni`, `deploy_url` v registru/GUI); nová verze orchestrátoru `140428cb51c2`; harness `--step p4-12` (N5a–c, N4a–c nad mock GitHub Actions). Měření čeká na merge, `infra.yml` a cluster.
 - 2026-12-04: **P4-12 návrh** – (a) repozitář per tenant: zakázka zákazníka do soukromého repa z `tenants.yaml` (`github_repo`), ne do veřejného `akczcz/adam`; (b) nasazení zakázky do Azure Container Apps po H5 přes GitHub Actions `deploy-zakazka` spuštěný executorem (varianta A), stav zpět pollem runu, selhání = bod `nasazeni`; předpoklad eval scénáře 6 (demo pro holdingového zákazníka 2026-12-11). Nic nenasazeno, neměřeno.
 - 2026-11-24: hostname GUI přejmenován `platforma.autonomous.place` → **`platform.autonomous.place`** (jednotná angličtina): `cloudflare setup` s `host: platform` (nový výchozí) přepíše doménu Access aplikace (nalezena podle jména, policy a AUD zůstávají), ingress tunelu a Key Vault `cloudflare-tunnel-hostname`, starý CNAME smaže; pody aplikace vezmou nový `TUNNEL_HOSTNAME` při příštím startu clusteru (ověření: `cluster status` → adresa, OTP login, `measure` N3a). **Provedeno 2026-11-24:** první `cloudflare setup` (run 45408466939) skončil na `GET /accounts: 9109 Invalid access token` (secret `CLOUDFLARE_ZT_TOKEN` byl po P4-10 revokovaný, nic se nezměnilo) → Adam vložil nový token → `setup` 45409960255: aplikace `renamed_from platforma.autonomous.place` (policy Service Auth + Allow zachovány, AUD stejný), service token rotován (do 2027-11-06), ingress tunelu `platform.autonomous.place`, DNS CNAME `platform` založen a `platforma` smazán, 6 hodnot v Key Vaultu; `status` 45410204333 potvrdil shodu Key Vaultu (`hostname`, `aud`, `team_domain` = true). Cluster stál, pody si nový hostname a rotovaný service token vezmou při příštím startu (`measure` si to pojistí `cf_sync`); živé ověření (OTP login, N3a) při dalším startu.
