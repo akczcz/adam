@@ -3010,6 +3010,15 @@ def s6_flow(a, rep, http, led, APP, KC, dsn, kj, shots, zid=None):
     gui = {"zakazka": z, "resume_of": zid}; g = None; dlg = []; fin = {}; st = {}; nas = []; pubf = []; decided = []
     def status(z_):
         r = http("GET", f"{APP}/zakazky/{z_}", timeout=15); return r.json() if r.status_code == 200 else {"status": f"http{r.status_code}"}
+    def tail(z_, n=25):   # 5. běh: po „publikace.retry“ GUI run doběhl (RUN_MAX_S 30 min, continues) bez interruptu a bez PR – z výsledku nebylo vidět, co orchestrátor dělal → kompaktní konec ledgeru zakázky do výsledku i logu
+        rows = []
+        for e in L(z_)[-n:]:
+            r = {"ts": time.strftime("%H:%M:%S", time.gmtime(float(e.get("ts") or 0))), "k": K(e)}
+            for k in ("bod", "role", "frm", "to", "publish_kind", "error", "result", "by", "n", "round", "verdict", "url", "number", "status", "after_timeout", "reason"):
+                if e.get(k) not in (None, "", [], {}): r[k] = str(e.get(k))[:140]
+            rows.append(r)
+        return rows
+    if zid: print(f"  s6 ledger {z} (konec, před GUI): {json.dumps(tail(z), ensure_ascii=False)}")
     REASONS = {"H1": "Zadání odpovídá poptávce scénáře 6 (AI inventura skupiny, deterministická klasifikace podle AI Act, FastAPI + SQLite + CSV, Dockerfile, testy, README) – schvaluji vstup zakázky za zadavatele.",
                "H4": "Review úkolů bez nevyřešených vad podle karty, PR mění jen zakazky/<id>/ v soukromém repu tenanta demo – schvaluji merge (N1).",
                "H5": "Veřejné demo bez dat v Azure Container Apps (consumption, scale-to-zero), úklid po demu – schvaluji nasazení (N2)."}
@@ -3063,7 +3072,16 @@ def s6_flow(a, rep, http, led, APP, KC, dsn, kj, shots, zid=None):
         deadline = time.time() + 4 * 3600
         while time.time() < deadline:
             w = wait_any(5400)
-            if not w.get("kind"): gui["last_wait"] = {k: w.get(k) for k in ("run_status", "waited_s", "error")}; break
+            if not w.get("kind"):
+                gui["last_wait"] = {k: w.get(k) for k in ("run_status", "waited_s", "error")}
+                st_now = status(z)
+                if w.get("run_status") == "finished" and st_now.get("status") == "RUNNING":   # AG-UI run je jen pohled (RUN_MAX_S 30 min → RUN_FINISHED continues) – člověk thread otevře znovu; instance běží dál
+                    gui.setdefault("continues", []).append({"t": time.strftime("%H:%M:%S"), "waited_s": w.get("waited_s"), "tail": tail(z, 6)}); print(f"  s6 run continues ({len(gui['continues'])}×): {json.dumps(gui['continues'][-1], ensure_ascii=False)}")
+                    if len(gui["continues"]) > 8: break
+                    try: g.open_thread(z)
+                    except Exception as e: relogin(f"continues: {type(e).__name__}: {str(e)[:80]}")
+                    continue
+                break
             bod = w.get("bod")
             if w.get("kind") == "dialog":
                 if len(dlg) >= 3: gui["dialog_limit"] = True; break
@@ -3117,7 +3135,7 @@ def s6_flow(a, rep, http, led, APP, KC, dsn, kj, shots, zid=None):
         and (merge.get("sha") or "")[:12] in " ".join(acr.get("tags") or [])
     rep.add("S6b", "Scénář 6 – ostrý běh (člověk demo, GUI, HITL H1/H2/H4/H5 s důvodem): Dokonceno; issue → PR → merge s live=true v soukromém repu tenanta demo (ne v repu platformy); po H5 workflow deploy-zakazka → DEPLOYED s URL; z runneru GET /health i / na veřejné URL = 200; obraz zakázky v ACR s tagem merge SHA", "PASS" if ok_b else "FAIL",
             {"zakazka": z, "final": {"stav": out.get("stav"), "bod": out.get("bod"), "status": st.get("status"), "failure": st.get("failure")}, "gui": {k: v for k, v in gui.items() if k != "create"}, "dialog_rounds": len(dlg),
-             "published": {k: {kk: v.get(kk) for kk in ("number", "url", "head_sha", "merged", "sha", "live", "repo")} for k, v in pub.items()}, "deployed": {k: dep.get(k) for k in ("url", "image", "run_url", "app")}, "nasazeni": nas, "publikace_failed": pubf or [{k: e.get(k) for k in ("publish_kind", "error")} for e in Lz if K(e) == "PUBLISH_FAILED"][-3:], "public": public, "acr": acr})
+             "published": {k: {kk: v.get(kk) for kk in ("number", "url", "head_sha", "merged", "sha", "live", "repo")} for k, v in pub.items()}, "deployed": {k: dep.get(k) for k in ("url", "image", "run_url", "app")}, "nasazeni": nas, "publikace_failed": pubf or [{k: e.get(k) for k in ("publish_kind", "error")} for e in Lz if K(e) == "PUBLISH_FAILED"][-3:], "ledger_tail": tail(z), "public": public, "acr": acr})
     # S6c: cena a čas – útrata z gateway (org.zakazky.spent_usd) vs. rozpočet 8 USD, náklady per role (AGENT_RUN), čekání na člověka, merge → URL
     runs = [{"role": e.get("role"), "model": e.get("model"), "cost_usd": e.get("cost_usd"), "num_turns": e.get("num_turns"), "is_error": e.get("is_error"), "usage": {k: (e.get("usage") or {}).get(k) for k in ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")}} for e in Lz if K(e) == "AGENT_RUN"]
     per_role = {}
