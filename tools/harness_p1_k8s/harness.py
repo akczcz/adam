@@ -3007,7 +3007,7 @@ def s6_flow(a, rep, http, led, APP, KC, dsn, kj, shots, zid=None):
     rep.add("S6a", "Scénář 6 – předletová kontrola: klíč modelu platí (alias live-<model> → 200, 1 token) a PAT z Key Vaultu vidí soukromé repo tenanta demo (GET /repos/akczcz/demo-ai-inventura přes gateway → 200); bez obou 200 se zakázka nezakládá (nic se neutratí)", "PASS" if pre_ok else "FAIL", {"model": lm, "github_demo": lg})
     if not pre_ok:
         rep.add("S6b", "Scénář 6 – ostrý běh zakázky", "FAIL", {"reason": "předletová kontrola neprošla"}); return
-    gui = {"zakazka": z, "resume_of": zid}; g = None; dlg = []; fin = {}; st = {}; nas = []; decided = []
+    gui = {"zakazka": z, "resume_of": zid}; g = None; dlg = []; fin = {}; st = {}; nas = []; pubf = []; decided = []
     def status(z_):
         r = http("GET", f"{APP}/zakazky/{z_}", timeout=15); return r.json() if r.status_code == 200 else {"status": f"http{r.status_code}"}
     REASONS = {"H1": "Zadání odpovídá poptávce scénáře 6 (AI inventura skupiny, deterministická klasifikace podle AI Act, FastAPI + SQLite + CSV, Dockerfile, testy, README) – schvaluji vstup zakázky za zadavatele.",
@@ -3075,6 +3075,10 @@ def s6_flow(a, rep, http, led, APP, KC, dsn, kj, shots, zid=None):
             if bod in REASONS:
                 if bod in decided: gui.setdefault("repeated_bod", []).append(bod)
                 gui[bod] = g.decide(REASONS[bod]); decided.append(bod); continue
+            if bod == "publikace":   # P4-3: publikace na GitHub selhala (3. běh: po Obnovit běh zakázky pozastavené restartem clusteru) → opakovat, nejvýš 3×
+                pf = next((e for e in reversed(L(z)) if K(e) == "PUBLISH_FAILED"), {}); pubf.append({k: pf.get(k) for k in ("publish_kind", "error", "live")})
+                if len(pubf) <= 3: gui[f"publikace_retry_{len(pubf)}"] = g.decide(f"Publikace {pf.get('publish_kind') or ''} selhala ({str(pf.get('error') or '')[:100]}) – opakuji (publikace.retry)."); continue
+                gui["publikace_reject"] = g.decide("Publikace selhala opakovaně – pozastavuji zakázku.", decision="reject"); break
             if bod == "nasazeni":
                 df = next((e for e in reversed(L(z)) if K(e) == "DEPLOY_FAILED"), {}); nas.append({k: df.get(k) for k in ("error", "run_url", "conclusion")})
                 if len(nas) == 1: gui["nasazeni_retry"] = g.decide(f"Nasazení selhalo ({str(df.get('error') or '')[:120]}) – opakuji jednou (deploy.retry)."); continue
@@ -3113,7 +3117,7 @@ def s6_flow(a, rep, http, led, APP, KC, dsn, kj, shots, zid=None):
         and (merge.get("sha") or "")[:12] in " ".join(acr.get("tags") or [])
     rep.add("S6b", "Scénář 6 – ostrý běh (člověk demo, GUI, HITL H1/H2/H4/H5 s důvodem): Dokonceno; issue → PR → merge s live=true v soukromém repu tenanta demo (ne v repu platformy); po H5 workflow deploy-zakazka → DEPLOYED s URL; z runneru GET /health i / na veřejné URL = 200; obraz zakázky v ACR s tagem merge SHA", "PASS" if ok_b else "FAIL",
             {"zakazka": z, "final": {"stav": out.get("stav"), "bod": out.get("bod"), "status": st.get("status"), "failure": st.get("failure")}, "gui": {k: v for k, v in gui.items() if k != "create"}, "dialog_rounds": len(dlg),
-             "published": {k: {kk: v.get(kk) for kk in ("number", "url", "head_sha", "merged", "sha", "live", "repo")} for k, v in pub.items()}, "deployed": {k: dep.get(k) for k in ("url", "image", "run_url", "app")}, "nasazeni": nas, "public": public, "acr": acr})
+             "published": {k: {kk: v.get(kk) for kk in ("number", "url", "head_sha", "merged", "sha", "live", "repo")} for k, v in pub.items()}, "deployed": {k: dep.get(k) for k in ("url", "image", "run_url", "app")}, "nasazeni": nas, "publikace_failed": pubf or [{k: e.get(k) for k in ("publish_kind", "error")} for e in Lz if K(e) == "PUBLISH_FAILED"][-3:], "public": public, "acr": acr})
     # S6c: cena a čas – útrata z gateway (org.zakazky.spent_usd) vs. rozpočet 8 USD, náklady per role (AGENT_RUN), čekání na člověka, merge → URL
     runs = [{"role": e.get("role"), "model": e.get("model"), "cost_usd": e.get("cost_usd"), "num_turns": e.get("num_turns"), "is_error": e.get("is_error"), "usage": {k: (e.get("usage") or {}).get(k) for k in ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")}} for e in Lz if K(e) == "AGENT_RUN"]
     per_role = {}
