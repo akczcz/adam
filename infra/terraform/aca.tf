@@ -15,6 +15,7 @@ resource "azurerm_container_app_environment" "zakazky" {
   name                       = "cae-platform-dev"
   location                   = var.location
   resource_group_name        = data.azurerm_resource_group.rg.name
+  logs_destination           = "log-analytics" # azurerm 5: povinné, když je nastaven log_analytics_workspace_id
   log_analytics_workspace_id = azurerm_log_analytics_workspace.zakazky.id
   tags                       = var.tags
 }
