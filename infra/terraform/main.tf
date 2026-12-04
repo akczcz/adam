@@ -101,7 +101,7 @@ resource "azurerm_kubernetes_cluster_node_pool" "kata" {
   node_taints                 = ["sandbox=kata:NoSchedule"]
   tags                        = var.tags
 
-  lifecycle { ignore_changes = [node_count] } # řídí autoscaler
+  lifecycle { ignore_changes = [node_count, upgrade_settings] } # node_count řídí autoscaler; upgrade_settings doplňuje Azure (výchozí max_surge 10 %) – jinak apply při zastaveném clusteru selže (OperationNotAllowed)
 }
 
 # Adopce poolu kata: vznikl při apply 2026-10-25 (AllocationFailed → stav Failed), ale do tf state se nedostal („already exists – needs to be

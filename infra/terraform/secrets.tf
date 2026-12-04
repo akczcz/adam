@@ -73,7 +73,7 @@ resource "azurerm_key_vault_secret" "github_token" {
   name         = "github-token"
   value        = var.github_token
   key_vault_id = azurerm_key_vault.kv.id
-  content_type = "GitHub fine-grained PAT (repo platformy: contents, issues, pull_requests, actions; P4-12a repozitáře tenantů z tenants.yaml: contents, issues, pull_requests) pro ostrý běh – jen v gateway (backendAuth) a ve workflow deploy-zakazka, ne v Gitu ani v aplikaci"
+  content_type = "GitHub fine-grained PAT (repo platformy + repozitáře tenantů z tenants.yaml: contents, issues, pull_requests, actions) – jen gateway (backendAuth) a workflow deploy-zakazka, ne Git ani aplikace" # Key Vault: max 255 znaků
   tags         = var.tags
   depends_on   = [time_sleep.kv_rbac]
   lifecycle { ignore_changes = [value] }
