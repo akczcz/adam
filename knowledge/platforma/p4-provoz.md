@@ -1,6 +1,6 @@
 ---
 tema: P4 – provoz platformy se zákazníkem po P3 (položky po jedné, každá PR + měření na AKS)
-naposledy_overeno: 2026-11-01
+naposledy_overeno: 2026-12-04
 ---
 
 # P4 – provoz
@@ -23,6 +23,7 @@ z [p3-zakaznik.md](p3-zakaznik.md) „Co zůstává zjednodušené i v P3“. Po
 | **P4-9** Rotace admina Postgresu | heslo admina Flexible Serveru jako provozní postup: ARM PATCH (identita Actions) → nová verze v Key Vaultu → ESO → nové pody Keycloaku, gateway a aplikace; poslední „ruční postup“ z tabulky P4-7 | ✅ 2026-11-05 AKS 98/98 PASS + 22 INFO, 2 běhy |
 | **P4-10** Pojmenovaný tunnel + Cloudflare Access | stálá adresa GUI (`platform.<doména>`; do 2026-11-24 `platforma.`), Access před hostname (e-mail OTP pro lidi, service token pro harness/operátora), origin ověřuje Access JWT (obrana při obejití Cloudflare); quick tunnel zůstává pro měření bez účtu | ✅ 2026-11-06 AKS 100/100 PASS + 23 INFO, 3 běhy – nasazeno na `platforma.autonomous.place` (workflow `cloudflare`), N3a/N3b PASS proti skutečnému Access; nález L2b (re-registrace klíčů gateway) opraven |
 | **P4-11** Úkoly z plánu ADR + smyčka Review → Implementace | Architekt zapíše plán strojově (`artifacts/ukoly.json`, 1–4 úkoly), Vývojář běží per úkol, Reviewer per úkol a kolo (≤ 2), `changes_requested` → oprava podle review; PR jednou po review všech úkolů; nevyřešený verdikt vidí člověk v H4 | ✅ 2026-11-20 AKS 101/101 PASS + 24 INFO + 1 SKIP, 2 běhy – V2a/V2b PASS (2 úkoly, smyčka `changes_requested` → oprava → `ok`, PR jednou); nález: L1c s ostrými tajemstvími v Key Vaultu = SKIP |
+| **P4-12** Repozitář per tenant + nasazení zakázky do Azure po H5 | (a) zakázka zákazníka nesmí do veřejného `akczcz/adam`: tenant v `tenants.yaml` nese `github_repo` (soukromé repo pod `akczcz`), rolegen z toho generuje autorizaci routy gateway, aplikace publikuje do repa tenanta; (b) H5 dnes = jen rozhodnutí PDP (`deploy` executor nic nenasadí, dogfooding deploy = merge); executor po H5 spustí GitHub Actions `deploy-zakazka` (`workflow_dispatch` přes routu `github.platform.internal`), ten postaví obraz ze `zakazky/<id>/` v ACR a nasadí Azure Container Apps; URL a stav zpět do ledgeru (`DEPLOYED`) a na kartu zakázky; selhání = bod `nasazeni` (opakovat / pozastavit) | ⬜ návrh 2026-12-04 (předpoklad eval scénáře 6 – demo pro holdingového zákazníka 2026-12-11) |
 | kandidát | mTLS mesh uvnitř clusteru (zbytek plaintextu mezi službami) | ⬜ |
 | kandidát | realm per tenant (vlastní IdP federace zákazníka) | ⬜ |
 | kandidát | SLA reporting (smluvní pohled místo timerů) | ⬜ |
@@ -512,6 +513,68 @@ GitHub #60). Od 2e6d1e6 harness L1c **přeskočí** (SKIP), když preflight `/_l
 tajemstvími tak neplatí tokeny ani nezakládá issue; ostrý běh patří jen do `p4-2-live` a eval scénářů. Kvalitu plánu a review živého modelu
 změří eval scénář 3 ([eval-scenare.md](../organization/eval-scenare.md)).
 
+## P4-12 Repozitář per tenant a nasazení zakázky do Azure po H5
+
+### P4-12a Repozitář per tenant (soukromé repo zákazníka)
+
+**Rozhodnutí (návrh 2026-12-04, Pozn. Adam):** `akczcz/adam` je veřejný; zakázka zákazníka (zadání, ADR, kód, issue a PR s jeho jménem) tam nepatří. Cílový repozitář je dnes napevno na třech místech: `P0_GITHUB_REPO` aplikace (`app.py`, výchozí `akczcz/adam`),
+autorizace routy `github-api` v rolegen (`render_k8s.py` `GITHUB_REPO`, CEL jen `/repos/akczcz/adam/`) a rozsah fine-grained PAT
+(`secrets.tf`: „repo platformy“). Zvoleno **repozitář per tenant**:
+
+| Prvek | Jak |
+|---|---|
+| Zdroj pravdy | `knowledge/organization/tenants.yaml`: tenant `demo` (`name: Holdingový zákazník – demo 2026-12-11`, `profile: standard`, `budget_usd: 30`, `role_pods: true`, `humans: [adam]`) s novým polem **`github_repo: akczcz/demo-ai-inventura`** (soukromé, založí Adam ručně, prázdné s README); tenanti bez pole = repo platformy (acme dogfooding) |
+| Gateway | rolegen generuje autorizaci routy `github-api` jako **sjednocení** repozitářů z `tenants.yaml` + repo platformy (preflight, workflow dispatch); každý repo cesta `/repos/<owner>/<repo>/` GET/POST/PATCH/PUT – stejná CEL, víc větví |
+| Aplikace | `_publish` a preflight berou repo z tenanta zakázky (`org.tenants.github_repo`, naplní rolegen/`tenants.yaml` při startu); `P0_GITHUB_REPO` zůstává jen jako výchozí; `P0_MERGE_TARGET` (materializace do stromu platformy) jen pro tenant platformy |
+| PAT | jeden fine-grained PAT s výběrem obou repozitářů (`adam`: contents, issues, pull_requests, **actions write** pro P4-12b; `demo-ai-inventura`: contents, issues, pull_requests); hodnota dál jen v Key Vaultu → ESO → gateway |
+| Viditelnost | repo private = vidí jen `akczcz`; po meetingu lze pozvat lidi zákazníka jako čtenáře (GitHub collaborator), nebo repo smazat; disclosure čl. 50 na issue/PR zůstává |
+| Měření | N5a preflight `GET /repos/akczcz/demo-ai-inventura` přes gateway 200/401 (zapojení), N5b zakázka tenanta `demo` publikuje issue/PR do repa tenanta a zakázka tenanta `acme` dál do repa platformy (mock GitHub per repo), N5c cesta mimo seznam repozitářů → gateway 403 |
+
+Zjednodušení: `tenants.yaml` je v tomto repu veřejné – název repa zákazníka tam bude vidět (ne obsah); pokud vadí, tenant `demo` jde
+přidat až v soukromém overlay (kandidát: `tenants.yaml` per prostředí). Tenant i repo po demu smazat (`cluster stop-zakazky`, GC klíčů).
+
+### P4-12b Nasazení po H5
+
+**Rozhodnutí (návrh 2026-12-04, Pozn. Adam):** eval scénář 6 ([eval-scenare.md](../organization/eval-scenare.md)) má publiku u holdingového zákazníka
+ukázat řetězec poptávka → firma → **aplikace běžící v Azure** → účet. Dnes H5 „nasazení“ = PDP rozhodne `deploy`, executor zapíše `EXECUTED`
+a nic nenasadí (`app.py` executor umí jen `merge`; procesy.md P5 „Dogfooding: deploy = merge do main“). Role SRE existuje (`roles/sre.yaml`),
+ale je `unevaluated` (P2-5 gate) a nemá deploy MCP server – plná P5 (runbook, předávací protokol, deploy-executor s token exchange T13) je
+mimo rozsah týdne. Zvoleno **v0 bez role SRE**: nasazení jako deterministická aktivita executoru přes CI, stejně jako merge.
+
+| Varianta | Pro | Proti | Verdikt |
+|---|---|---|---|
+| **A** executor po H5 → `workflow_dispatch` GitHub Actions `deploy-zakazka` → `az acr build` + `az containerapp up` (OIDC identita Actions) | vše existující: routa `github.platform.internal` + PAT v gateway (POST pod `/repos/akczcz/adam/` je povolen), OIDC federace prostředí `dev`, ACR; krátkodobý credential vydaný až po H5 = tvar T13; žádné tajemství v podu ani v aplikaci | PAT potřebuje navíc oprávnění `actions: write`; stav nasazení se musí dotázat zpět (poll runu) | **zvoleno** |
+| B deploy MCP server (Helm/ACA) + role SRE s evaly | odpovídá procesy.md P5 a `roles/sre.yaml` | nový MCP server, evaly role, egress routa na ARM s `backendAuth`, token exchange – dny práce, bez měření do 2026-12-11 | později (P4 kandidát „P5 naostro“) |
+| C CI nasadí automaticky při merge do `main` (push trigger) | nejmenší změna | nasazení předchází H5 → N2 bez schválení člověka; H5 by byl formalita po faktu | ne (porušuje autonomie.md N2) |
+| D nasazení do AKS platformy přes Flux (manifest do `infra/`) | žádný další Azure zdroj | zakázka zákazníka v clusteru platformy (hranice tenantů), Flux reconcile mimo workflow, veřejný vstup jen přes tunnel | ne |
+
+Návrh mechanismu (A):
+
+| Prvek | Jak |
+|---|---|
+| Spouštěč | `executor(action=deploy)` po H5: PDP allow → `_publish(z, "deploy", …)` = `POST /repos/akczcz/adam/actions/workflows/deploy-zakazka.yml/dispatches` (vždy repo platformy – tam žije workflow) s `inputs: {repo: <repo tenanta>, zakazka, sha, app_path}` (`ref: main`, merge SHA z H4); ledger `DEPLOY_DISPATCHED` |
+| Workflow `deploy-zakazka` | běží v `akczcz/adam` (OIDC federace `environment:dev` existuje jen pro repo platformy); vstup `repo` + `sha` + `zakazka`; soukromé repo tenanta stáhne PAT z Key Vaultu (identita Actions ho čte už v `measure`), nikdy přes Actions secret; `az acr build` z `zakazky/<id>/` (Dockerfile z úkolu Vývojáře; tag = merge SHA), `az containerapp up` do prostředí `cae-platform-dev` (consumption, external ingress, port 8080, `--min-replicas 0`), název `zak-<id-lower>`; summary + komentář na issue zakázky s URL (disclosure `generated_by: platform`) |
+| Stav zpět | aplikace polluje `GET …/actions/runs?event=workflow_dispatch` (GET povolen) do `conclusion`; `success` → `GET <url>/health` 200 → ledger `DEPLOYED url= image= run=` → registr `org.zakazky.deploy_url`; `failure`/timeout 15 min → bod **`nasazeni`** (opakovat / pozastavit; SLA 4 h → vlastník Nasazení, jako `publikace` P4-3) |
+| GUI | karta zakázky `Dokonceno`: odkaz na aplikaci + run; FinOps: řádek „nasazení“ s odhadem ceny z ceníku ACA (mimo ledger gateway; skutečná cena až z Azure Cost Management – označit jako odhad) |
+| Rollback / úklid | reverzibilní alternativa N2 v0 = `az containerapp revision` předchozí revize (workflow `cluster` akce `deploy-rollback`), úklid `deploy-cleanup <id>` po demu; ACA prostředí vzniká Terraformem (`infra/terraform`, consumption, bez VNet – POC bez dat) |
+| Hranice | nasazená aplikace je **veřejná bez autentizace** (demo bez dat); scénář 6 to vyžaduje – pro ostrý provoz by vstup šel přes Cloudflare Access nebo ACA built-in auth (Entra); Dockerfile Vývojáře běží jako non-root, obraz z ACR, bez tajemství |
+| Orchestrátor | změna `zakazka_wf.py` (nová verze, Dapr named versioning E6): H5 → `executor(deploy)` → `wait_deploy` (poll aktivita) → `nasazeni` bod; starší instance běží na své verzi |
+
+Prerekvizity (Adam ručně, mimo Git): soukromé repo `akczcz/demo-ai-inventura`; fine-grained PAT v Key Vaultu znovu vydat pro obě repa
+(`Actions: Read and write` jen na repo platformy); registrace
+providera `Microsoft.App` v předplatném; ACA prostředí Terraformem (identita Actions potřebuje Contributor na RG platformy – má).
+
+Varianta pro později: workflow přímo v repu tenanta s vlastní federovanou identitou (`azure-oidc.sh` přidá subjekt repa) – zákazník pak
+nasazení vlastní; v0 ne (další identita a Terraform před demem).
+
+Měření `--step p4-12` = p4-11 + **N5a–c** (repo per tenant) + **N4a–c** nad mock GitHubem (`mock_github.py` dostane `dispatches` a `runs`): N4a po H5 ledger
+`DEPLOY_DISPATCHED` s run id a `ref: main`; N4b mock run `success` → `DEPLOYED` s URL, karta zakázky ukazuje odkaz, `org.zakazky.deploy_url`;
+N4c mock run `failure` → bod `nasazeni` v GUI (opakovat → `DEPLOYED`; pozastavit → `Pozastaveno`), PDP bez approval tokenu → `EXECUTOR_REFUSED`.
+Ostré nasazení do ACA změří až eval scénář 6 (N4d ručně: URL 200, obraz v ACR s tagem merge SHA, komentář na issue).
+
+Časový plán k demu 2026-12-11: P4-12a (tenant, rolegen, aplikace) + P4-12b kód + mock měření do 2026-12-05, repo + Terraform ACA + PAT 2026-12-08, ostrý běh scénáře 6 2026-12-08/09,
+záznam `promo` 2026-12-10. Pokud N4 nebo ACA neprojde, demo běží bez nasazení (scénář jako 1–5: PR a GUI) – rozhodnout nejpozději 2026-12-09.
+
 ## Rizika
 
 | Riziko | Řešení |
@@ -527,9 +590,12 @@ změří eval scénář 3 ([eval-scenare.md](../organization/eval-scenare.md)).
 | Předletová kontrola `/_live/model` je placená (1 token) | jen na vyžádání v `p4-2-live` a v L1a (s výchozím klíčem 401, nic se neplatí) |
 | Mandát obnoví jiný člověk tenanta než schvalovatel → role jedná jeho jménem | ledger `MANDAT renewed by`, GUI ukazuje držitele; kdo klikne, přebírá odpovědnost (T1) – stejné jako schválení |
 | Keepalive = GUI otevřené v zapomenuté záložce drží mandát „navždy“ | jen dokud žije refresh token GUI (Keycloak SSO session); prodlužuje jen živý mandát držitele; ~~zapsat do GUI timeout session (kandidát)~~ **P4-5**: idle odhlášení 30 min, keepalive jen při aktivitě posledních 10 min |
+| PAT v gateway dostane `actions: write` (P4-12) – spuštění libovolného workflow repa | autorizace routy gateway jen na `…/actions/workflows/deploy-zakazka.yml/dispatches` (+ GET runs); workflow sám přijme jen `zakazky/<id>/` a `ref: main`; dispatch jen z executoru s approval tokenem H5 |
+| Nasazená POC aplikace je veřejná bez autentizace (P4-12, scénář 6) | bez reálných dat, `--min-replicas 0`, smazat po demu (`deploy-cleanup`); pro ostrý provoz Access / ACA auth |
 | Tokeny v souboru aplikace | krátkodobé (30 min), 0600, tytéž tokeny jsou v historii workflow v Postgresu; úklid po 30 dnech |
 
 ## Changelog
+- 2026-12-04: **P4-12 návrh** – (a) repozitář per tenant: zakázka zákazníka do soukromého repa z `tenants.yaml` (`github_repo`), ne do veřejného `akczcz/adam`; (b) nasazení zakázky do Azure Container Apps po H5 přes GitHub Actions `deploy-zakazka` spuštěný executorem (varianta A), stav zpět pollem runu, selhání = bod `nasazeni`; předpoklad eval scénáře 6 (demo pro holdingového zákazníka 2026-12-11). Nic nenasazeno, neměřeno.
 - 2026-11-24: hostname GUI přejmenován `platforma.autonomous.place` → **`platform.autonomous.place`** (jednotná angličtina): `cloudflare setup` s `host: platform` (nový výchozí) přepíše doménu Access aplikace (nalezena podle jména, policy a AUD zůstávají), ingress tunelu a Key Vault `cloudflare-tunnel-hostname`, starý CNAME smaže; pody aplikace vezmou nový `TUNNEL_HOSTNAME` při příštím startu clusteru (ověření: `cluster status` → adresa, OTP login, `measure` N3a). **Provedeno 2026-11-24:** první `cloudflare setup` (run 45408466939) skončil na `GET /accounts: 9109 Invalid access token` (secret `CLOUDFLARE_ZT_TOKEN` byl po P4-10 revokovaný, nic se nezměnilo) → Adam vložil nový token → `setup` 45409960255: aplikace `renamed_from platforma.autonomous.place` (policy Service Auth + Allow zachovány, AUD stejný), service token rotován (do 2027-11-06), ingress tunelu `platform.autonomous.place`, DNS CNAME `platform` založen a `platforma` smazán, 6 hodnot v Key Vaultu; `status` 45410204333 potvrdil shodu Key Vaultu (`hostname`, `aud`, `team_domain` = true). Cluster stál, pody si nový hostname a rotovaný service token vezmou při příštím startu (`measure` si to pojistí `cf_sync`); živé ověření (OTP login, N3a) při dalším startu.
 - 2026-11-23: eval scénář 5, 1. běh (Z-11231600): nález 23 – timeout rozhodovacího bodu (H1a/H1/H2/H4/H5, dialog, klasifikace, rozpocet, role, publikace) dřív ukončil workflow (`COMPLETED` = `Pozastaveno`, Resume nemožný, práce ztracená); teď timeout = **pauza** stejnou cestou jako Stop (`pause_timeout`: `SUSPENDED`, `STOP by=timeout`, registr `Pozastaveno`) a po Resume se bod vystaví znovu – nová verze orchestrátoru `3c55dfff17a9`, harness P26c/B4 upraveny. Nálezy 21–22: stanovisko H1a jde rolím, Account má opravný běh bez `zadani.md` ([eval-scenare.md](../organization/eval-scenare.md)). 2. běh (Z-11232007) `Dokonceno` 0,177 USD – scénáře 1–5 hotové.
 - 2026-11-23: eval scénář 4 ostře `Dokonceno` ve 2 bězích (Z-11231015 stop/resume 0,955 USD; Z-11231246 navýšení rozpočtu 1,226 USD) – nálezy 17, 18, 20 opraveny ([eval-scenare.md](../organization/eval-scenare.md)): Resume zakázky z její karty (AG-UI `action=resume`), stop/resume tenanta jen nad živými zakázkami (dřív prošel stovky zakázek harnessu, GUI bez odezvy, a obnovil 48 starých), mazání v podu role se propíše do `work/` (`FILES_REMOVED`); workflow `cluster` nová akce `stop-zakazky` a širší `diag`. Nález 19 (sonda propagace klíčů účtuje zakázce) a kandidáti (strop klíče = zbývající rozpočet) zapsány. Measure p4-11 běh 4: 100/1 – jediný FAIL N3a falešný (otevřená záložka GUI operátora = Access identita e-mail vedle service tokenu), kontrola opravena.
