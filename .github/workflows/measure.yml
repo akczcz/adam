@@ -12,7 +12,7 @@ on:
         description: krok harnessu P1/P2 (zakázka end-to-end v AKS, role jako Kata pody; ~15–30 min, škáluje pool kata z 0) – none = jen stav; s6 = eval scénář 6 – ostrý běh zakázky tenanta demo s nasazením do Azure (platí se, ~2 h)
         type: choice
         default: none
-        options: [none, s6, p4-12, p4-11, p4-10, p4-9, p4-8, p4-7, p4-6, p4-5, p4-4, p4-3, p4-2, p4-2-live, p4-1, p3-6, p3-5, p3-4, p3-3, p3-2, p3-1, p2-6, p2-4, p2-3, p2-5, p2-2, p2-1]   # p4-2-live = ostrý běh (živý model, skutečný GitHub; vyžaduje ostrá tajemství v Key Vaultu, platí se)
+        options: [none, s6, s6-fix, p4-12, p4-11, p4-10, p4-9, p4-8, p4-7, p4-6, p4-5, p4-4, p4-3, p4-2, p4-2-live, p4-1, p3-6, p3-5, p3-4, p3-3, p3-2, p3-1, p2-6, p2-4, p2-3, p2-5, p2-2, p2-1]   # p4-2-live = ostrý běh (živý model, skutečný GitHub; vyžaduje ostrá tajemství v Key Vaultu, platí se)
       s6_zakazka:
         description: jen e2e=s6 – ID existující zakázky scénáře 6, kterou má harness dokončit (Obnovit běh + HITL) místo založení nové
         type: string
