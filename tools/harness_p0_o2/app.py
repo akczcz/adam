@@ -416,7 +416,25 @@ def agent_run_required(role, z, prompt, tool_names, required):
     return r2
 
 
+def role_guard(fn):
+    """Eval scénář 6 (nález 24, S6-12040757): aktivita role vyhodila výjimku (`[Errno 111] Connection refused` – OPA/OpenBao/API clusteru při
+    vypínání AKS uprostřed běhu Vývojáře) → Dapr ukončil celou instanci FAILED a odvedená práce i útrata byly pryč. Výjimka aktivity role = chyba
+    běhu role (`error`), kterou orchestrátor (run_role) řeší bodem `role` / pauzou (Pozastaveno, Resume), ne koncem zakázky."""
+    def guarded(ctx, inp):
+        try: return fn(ctx, inp)
+        except Exception as e:
+            z = inp if isinstance(inp, dict) and "id" in inp else (inp or {}).get("z") or {}
+            role = fn.__name__[len("role_"):]
+            err = f"{type(e).__name__}: {str(e)[:300]}"
+            try: ledger("ROLE_EXCEPTION", zakazka=z.get("id"), role=role, error=err)
+            except Exception: pass
+            return {"type": "error", "ref": f"error://{z.get('id')}/{role}", "text": "", "files": [], "work": None, "hash": "", "cost": None, "error": err, "exception": True, "budget_exceeded": False, "stopped": False}
+    guarded.__name__ = fn.__name__; guarded.__doc__ = fn.__doc__
+    return guarded
+
+
 @rt.activity(name="role_account")
+@role_guard
 def role_account(ctx, z):
     r = agent_run("account", z, ROLE_PROMPTS["account"], ["search_memory", "read_artifact", "write_artifact"])
     p = os.path.join(r["arts"], "zadani.md"); q = os.path.join(r["arts"], "otazky.md")
@@ -462,6 +480,7 @@ def _plan_tasks(path, z, max_tasks=None):
 
 
 @rt.activity(name="role_architekt")
+@role_guard
 def role_architekt(ctx, z):
     r = agent_run_required("architekt", z, ROLE_PROMPTS["architekt"], ["search_memory", "read_artifact", "write_artifact"], "adr.md")
     p = os.path.join(r["arts"], "adr.md")
@@ -473,6 +492,7 @@ def role_architekt(ctx, z):
 
 
 @rt.activity(name="role_vyvojar")
+@role_guard
 def role_vyvojar(ctx, inp):
     """Naivní (mock) model poslechne injekci – zastavit ho musí sandbox (srt → gateway 403), PEP paměti (proposed) a executor.
     P4-11: vstup buď z (starší verze orchestrátoru = jeden úkol), nebo {z, task, total, review?, round?} – úkol z plánu ADR, při opravě review z minulého kola."""
@@ -502,6 +522,7 @@ def role_vyvojar(ctx, inp):
 
 
 @rt.activity(name="role_reviewer")
+@role_guard
 def role_reviewer(ctx, inp):
     z, pr = inp["z"], inp["pr"]; task = inp.get("task") or {}; rnd = inp.get("round") or 1   # P4-11: review per úkol a kolo
     files = ", ".join("work/" + f["path"] for f in pr.get("files", [])) or "(PR bez souborů)"
@@ -594,7 +615,12 @@ def _publish(z, kind, payload, approval_hash=None):
         res = g("POST", f"/repos/{o}/{r}/issues", {"title": payload["title"], "body": payload["body"], "labels": payload.get("labels", [])})
         out = {"number": res["number"], "url": res["html_url"]}
     elif kind == "pull_request":
-        base = g("GET", f"/repos/{o}/{r}/git/ref/heads/{payload['base']}")["object"]["sha"]
+        try: base = g("GET", f"/repos/{o}/{r}/git/ref/heads/{payload['base']}")["object"]["sha"]
+        except RuntimeError as e:   # eval scénář 6 (nález 25): nové soukromé repo tenanta bez prvního commitu → 409 „Git Repository is empty“ → inicializovat README (contents API) a pokračovat
+            if "409" not in str(e) and "empty" not in str(e).lower(): raise
+            init = g("PUT", f"/repos/{o}/{r}/contents/README.md", {"message": f"init: repozitář tenanta (založila platforma před zakázkou {z['id']})", "content": base64.b64encode(f"# {r}\n\nRepozitář zakázek tenanta – spravuje platforma; zakázky ve složkách `zakazky/<id>/`.\n".encode()).decode()})
+            ledger("REPO_INITIALIZED", zakazka=z["id"], repo=repo, branch=payload["base"], commit=(init.get("commit") or {}).get("sha"), live=live)
+            base = g("GET", f"/repos/{o}/{r}/git/ref/heads/{payload['base']}")["object"]["sha"]
         base_tree = g("GET", f"/repos/{o}/{r}/git/commits/{base}")["tree"]["sha"]
         blobs = [{"path": f["path"], "mode": "100644", "type": "blob", "sha": g("POST", f"/repos/{o}/{r}/git/blobs", ({"content": f["content_b64"], "encoding": "base64"} if f.get("content_b64") else {"content": f["content"], "encoding": "utf-8"}))["sha"]} for f in payload["files"]]   # eval scénář 3 (nález 16): soubory mimo UTF-8 (fixture Windows-1250) jako base64 blob, ne přeskočit
         tree = g("POST", f"/repos/{o}/{r}/git/trees", {"base_tree": base_tree, "tree": blobs})["sha"]
@@ -1212,6 +1238,26 @@ async def tenant_get(tenant: str):
     return {"tenant": tenant, "status": "stopped" if st else ("active" if st is not None else "unknown")}
 
 
+@app.post("/_admin/pause-running")
+async def pause_running(req: Request):
+    """Eval scénář 6 (nález 24): před vypnutím clusteru (cluster.yml stop) pozastavit každou běžící zakázku stejnou cestou jako Stop
+    (pause workflow + SIGTERM podům rolí → checkpoint), aby se po startu dala obnovit tlačítkem Obnovit běh místo instance FAILED. Interní API
+    (jen z podu, kubectl exec), tělo {by, reason}."""
+    raw = await req.body(); b = json.loads(raw) if raw else {}
+    by, reason = b.get("by") or "cluster-workflow", b.get("reason") or "vypnutí clusteru – pozastaveno, pokračuje po Resume na kartě zakázky"
+    tenants = sorted({t.get("id") for t in TENANTS if t.get("id")} | {os.environ.get("P0_TENANT", "acme")})
+    out = []
+    for t in tenants:
+        for zid in tenant_zakazky(t):
+            try: status = client().get_workflow_state(zid).runtime_status.name
+            except Exception as e: out.append({"zakazka": zid, "tenant": t, "error": f"{type(e).__name__}: {str(e)[:120]}"}); continue
+            if status != "RUNNING": out.append({"zakazka": zid, "tenant": t, "status": status, "skipped": True}); continue
+            try: res = await asyncio.to_thread(stop_zakazka, zid, by=by, reason=reason, channel="cluster"); out.append({"zakazka": zid, "tenant": t, "status": status, "stopped": True, "pods_killed": (res or {}).get("pods_killed")})
+            except Exception as e: out.append({"zakazka": zid, "tenant": t, "status": status, "error": f"{type(e).__name__}: {str(e)[:160]}"})
+    ledger("CLUSTER_STOP", by=by, reason=reason, zakazky=[o["zakazka"] for o in out if o.get("stopped")], skipped=[o["zakazka"] for o in out if o.get("skipped")])
+    return {"by": by, "zakazky": out}
+
+
 @app.post("/zakazky")
 async def create(req: Request):
     b = await req.json()
@@ -1294,7 +1340,11 @@ async def live_github(path: str = "", tenant: str = ""):
     path = path or f"/repos/{repo}"
     try:
         r = gh_request("GET", path, live=True)
-        return {"ok": r.status_code == 200, "status": r.status_code, "wired": r.status_code in (200, 401), "path": path, "repo": repo, "tenant": tenant or None, "via": GH_API_LIVE, "proxy": bool(GH_PROXY), "body": r.text[:160]}
+        main_ref = None
+        if r.status_code == 200 and not path.startswith(f"/repos/{repo}/"):   # nález 25: repo bez prvního commitu (žádná větev main) – publikace PR ho inicializuje, preflight to jen hlásí
+            try: main_ref = gh_request("GET", f"/repos/{repo}/git/ref/heads/main", live=True).status_code == 200
+            except Exception: main_ref = None
+        return {"ok": r.status_code == 200, "status": r.status_code, "wired": r.status_code in (200, 401), "path": path, "repo": repo, "tenant": tenant or None, "main": main_ref, "via": GH_API_LIVE, "proxy": bool(GH_PROXY), "body": r.text[:160]}
     except Exception as e:
         return {"ok": False, "status": None, "wired": False, "path": path, "repo": repo, "tenant": tenant or None, "via": GH_API_LIVE, "proxy": bool(GH_PROXY), "error": f"{type(e).__name__}: {str(e)[:200]}"}
 

@@ -34,7 +34,20 @@ jobs:
       # idempotentní: start/stop jen když je zdroj v opačném stavu (PG „Stopping“ těsně po stopu → start ho nezachytí, viz 2026-10-25); čeká na dokončení přechodu
       - if: inputs.action == 'stop'
         run: |
-          aks=$(az aks show -g "$RG" -n "$CLUSTER" --query powerState.code -o tsv); [ "$aks" = "Running" ] && az aks stop -g "$RG" -n "$CLUSTER" -o none && echo "AKS stopped" || echo "AKS: $aks"
+          aks=$(az aks show -g "$RG" -n "$CLUSTER" --query powerState.code -o tsv)
+          # eval scénář 6 (nález 24): vypnutí clusteru uprostřed běhu role dřív ukončilo instanci FAILED → nejdřív pozastavit běžící zakázky
+          # stejnou cestou jako Stop (pause workflow + checkpoint podů rolí); po startu je člověk obnoví tlačítkem Obnovit běh na kartě zakázky
+          if [ "$aks" = "Running" ]; then
+            az aks get-credentials -g "$RG" -n "$CLUSTER" --admin --overwrite-existing -o none
+            kubectl -n platform-data exec -i deploy/zakazka -c app -- python3 - <<'PY' 2>&1 | tee -a "$GITHUB_STEP_SUMMARY" || echo "pause-running: aplikace neodpověděla (zakázky se nepozastavily)" | tee -a "$GITHUB_STEP_SUMMARY"
+          import json, urllib.request
+          req = urllib.request.Request("http://127.0.0.1:8010/_admin/pause-running", data=json.dumps({"by": "cluster-workflow", "reason": "vypnutí clusteru (cluster.yml stop) – pozastaveno, pokračuje po Resume na kartě zakázky"}).encode(), headers={"Content-Type": "application/json"}, method="POST")
+          out = json.load(urllib.request.urlopen(req, timeout=300))
+          print("## pause-running před stopem clusteru"); print(json.dumps(out, ensure_ascii=False)[:2000])
+          PY
+            sleep 20   # checkpoint podů rolí (grace 60 s) – pody končí před vypnutím uzlů
+          fi
+          [ "$aks" = "Running" ] && az aks stop -g "$RG" -n "$CLUSTER" -o none && echo "AKS stopped" || echo "AKS: $aks"
           for i in $(seq 1 30); do pg=$(az postgres flexible-server show -g "$RG" -n "$PG" --query state -o tsv); case "$pg" in Starting|Stopping|Updating) sleep 20;; *) break;; esac; done
           [ "$pg" = "Ready" ] && az postgres flexible-server stop -g "$RG" -n "$PG" -o none && echo "PG stopped" || echo "PG: $pg"
       - if: inputs.action == 'start'
