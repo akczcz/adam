@@ -3042,13 +3042,14 @@ def fix6_flow(a, rep, http, led, APP):
             if K(e) == "DIALOG_WAIT" and "dialog" not in done: answer_dialog(z2); done.add("dialog")
             if K(e) == "HITL_WAIT" and e.get("bod") in ("H1", "H2") and e["bod"] not in done:
                 approve(z2, e["bod"], e.get("artifact_hash"), f"F24: {e['bod']} schváleno harnessem, cíl = běh Vývojáře."); done.add(e["bod"])
-        pod = next((e for e in reversed(Lz) if e.get("kind") == "ROLE_POD" and e.get("role") == "vyvojar" and e.get("phase") in ("Running", "Pending")), None)
+        # ROLE_POD (phase) vzniká až po doběhnutí podu – mock Vývojář běží ~40 s, proto pod v běhu = ROLE_POD_CREATE bez následného ROLE_POD téhož podu
+        pod = next((e for e in reversed(Lz) if e.get("kind") == "ROLE_POD_CREATE" and e.get("role") == "vyvojar" and not any(x.get("kind") == "ROLE_POD" and x.get("pod") == e.get("pod") for x in Lz)), None)
         if pod: break
-        time.sleep(4)
-    d2["approved"] = sorted(done); d2["vyvojar_pod"] = {k: pod.get(k) for k in ("pod", "phase")} if pod else None
+        time.sleep(1.5)
+    d2["approved"] = sorted(done); d2["vyvojar_pod"] = {"pod": pod.get("pod"), "created_s": round(time.time() - t0, 1)} if pod else None
     ok2 = False
     if pod:
-        time.sleep(5)
+        time.sleep(3)
         r_ = http("POST", f"{APP}/_admin/pause-running", json={"by": "harness-cluster-stop", "reason": "F24: simulace cluster.yml stop (nález 24)"}, timeout=300); pr_ = r_.json() if r_.status_code == 200 else {"http": r_.status_code, "text": r_.text[:200]}
         mine = next((o for o in (pr_.get("zakazky") or []) if o.get("zakazka") == z2), None); d2["pause_running"] = {"http": r_.status_code, "mine": mine, "n": len(pr_.get("zakazky") or [])}
         st2 = wait_status(z2, {"SUSPENDED", "COMPLETED", "FAILED"}, 120); d2["after_pause"] = st2.get("status")
