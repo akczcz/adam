@@ -3009,9 +3009,12 @@ def fix6_flow(a, rep, http, led, APP):
             time.sleep(3)
         return st
     def approve(z_, bod, hh, reason): return http("POST", f"{APP}/zakazky/{z_}/approve/{bod}", json={"by": "harness-human", "by_kind": "human", "artifact_hash": hh, "exp_s": 86400, "reason": reason}, timeout=20)
+    def answer_dialog(z_): return http("POST", f"{APP}/zakazky/{z_}/dialog", json={"by": "harness-human", "answer": "Stačí jeden soubor NOTES.md v adresáři zakázky; rozpočet i termín výchozí."}, timeout=15)   # mock Account se v 1. kole vždy ptá (P3-3) – bez odpovědi by bod dialog vypršel místo H1
     # ---- F26 ----
     z1 = f"F26-{tag}"; d = {"zakazka": z1}; t0 = time.time()
     http("POST", f"{APP}/zakazky", json={"id": z1, "poptavka": f"Přidej do repa platformy soubor zakazky/{z1}/NOTES.md (ověření nálezu 26: schválení hned po Resume).", "hitl_timeout_s": 30, "budget_timeout_s": 600, "klasifikace": KLAS_NO}, timeout=15)
+    w0 = wait_ev(z1, lambda e: K(e) in ("DIALOG_WAIT", "HITL_WAIT"), 300); d["first_wait"] = K(w0) if w0 else None
+    if w0 and K(w0) == "DIALOG_WAIT": d["dialog_http"] = answer_dialog(z1).status_code
     w1 = wait_ev(z1, lambda e: K(e) == "HITL_WAIT" and e.get("bod") == "H1", 300); d["hitl_wait_h1_s"] = round(time.time() - t0, 1)
     tmo = wait_ev(z1, lambda e: K(e) == "HITL_TIMEOUT" and e.get("bod") == "H1", 120) if w1 else None
     st1 = wait_status(z1, {"SUSPENDED", "COMPLETED", "FAILED"}, 120) if tmo else status(z1); d["after_timeout"] = {"status": st1.get("status"), "stop": next(({k: e.get(k) for k in ("by", "reason")} for e in reversed(L(z1)) if e.get("kind") == "STOP"), None)}
@@ -3036,6 +3039,7 @@ def fix6_flow(a, rep, http, led, APP):
     while time.time() - t0 < 600:
         Lz = L(z2)
         for e in Lz:
+            if K(e) == "DIALOG_WAIT" and "dialog" not in done: answer_dialog(z2); done.add("dialog")
             if K(e) == "HITL_WAIT" and e.get("bod") in ("H1", "H2") and e["bod"] not in done:
                 approve(z2, e["bod"], e.get("artifact_hash"), f"F24: {e['bod']} schváleno harnessem, cíl = běh Vývojáře."); done.add(e["bod"])
         pod = next((e for e in reversed(Lz) if e.get("kind") == "ROLE_POD" and e.get("role") == "vyvojar" and e.get("phase") in ("Running", "Pending")), None)
@@ -3830,7 +3834,7 @@ def step_p2_1(a, rep, env, images=False, registry=False, identity=False, egress=
             if e7: e7_rotation(a, rep, kj, http, APP)   # P3-6 E7c: rotace certifikátů bez restartu
         else:
             http("POST", f"{APP}/zakazky", json={"id": zid, "poptavka": f"Přidej do repa platformy soubor zakazky/{zid}/NOTES.md s poznámkou, že zakázka proběhla v AKS s konfigurací rolí z Gitu.", "hitl_timeout_s": 7200, "klasifikace": KLAS_NO}, timeout=15)
-            issue = pub(zid, "issue"); assert issue, f"issue nebylo publikováno; ledger: {[(e['kind'], e.get('role'), e.get('error') or e.get('phase')) for e in led() if e.get('zakazka') == zid][-8:]}"
+            issue = pub(zid, "issue"); assert issue, f"issue nebylo publikováno; ledger: {[(e['kind'], e.get('event') or e.get('role'), e.get('error') or e.get('phase') or e.get('bod')) for e in led() if e.get('zakazka') == zid][-8:]}"
             gh_post(f"/issues/{issue['number']}/comments", {"body": "/schvaluji"}, "stranger")
             time.sleep(5); adr_early = hash_of(zid, "adr://")
             gh_post(f"/issues/{issue['number']}/comments", {"body": "/schvaluji – zadání odpovídá"}, "adam")
@@ -4266,7 +4270,7 @@ def main():
      "p4-11": lambda a, rep, env: step_p2_1(a, rep, env, images=True, identity=True, egress=True, gui=True, tenant=True, gov=True, klas=True, o3=True, e3=True, e4=True, e1=True, e2=True, e6=True, e7=True, e8=True, e9=True, e10=True, e11=True, e12=True, e13=True, m1=True, l1=True, l2=True, n1=True, n2=True, q1=True, r1=True, r2=True, r3=True, n3=True, v2=True),   # P4-11: p4-10 + V2a–c (úkoly z plánu ADR, smyčka review)
      "p4-12": lambda a, rep, env: step_p2_1(a, rep, env, images=True, identity=True, egress=True, gui=True, tenant=True, gov=True, klas=True, o3=True, e3=True, e4=True, e1=True, e2=True, e6=True, e7=True, e8=True, e9=True, e10=True, e11=True, e12=True, e13=True, m1=True, l1=True, l2=True, n1=True, n2=True, q1=True, r1=True, r2=True, r3=True, n3=True, v2=True, n4=True),   # P4-12: p4-11 + N5a–c (repozitář per tenant) + N4a–c (nasazení po H5, mock GitHub Actions)
      "p4-2-live": lambda a, rep, env: step_live(a, rep, env),
-     "s6-fix": lambda a, rep, env: step_p2_1(a, rep, env, images=True, identity=True, egress=True, fix6=True),
+     "s6-fix": lambda a, rep, env: step_p2_1(a, rep, env, images=True, identity=True, egress=True, gui=True, fix6=True),   # gui=True: jen GUI větev P2-1 odpovídá na dialog Accountu (mock se v 1. kole ptá)
      "s6": lambda a, rep, env: step_p2_1(a, rep, env, images=True, identity=True, egress=True, gui=True, s6=True)}[a.step](a, rep, env)   # s6: eval scénář 6 – ostrý běh zakázky tenanta demo s nasazením do Azure Container Apps (platí se, jen na pokyn)   # p4-2-live: ostrý běh (živý model + skutečný GitHub) – jen na vyžádání, platí se   # p3-1: GUI řídí zakázku; registry/finops checky (P25/P26) jsou v p2-6   # p1-6 = alias (od P2-1 je konfigurace z Gitu)
     out = RESULTS / f"{a.step}-{time.strftime('%Y%m%d-%H%M%S')}.json"
     out.write_text(json.dumps({"meta": {"started": time.strftime("%Y-%m-%dT%H:%M:%S"), "step": a.step, "context": a.context, "kind": sh([a.kind, "version"]).stdout.strip() if a.kind else None, "images": IMAGES}, "checks": rep.checks}, ensure_ascii=False, indent=1))
