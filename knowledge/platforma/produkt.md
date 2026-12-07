@@ -1,6 +1,6 @@
 ---
 tema: Produkt – fáze P0–P3 nad rozhodnutou architekturou; stav, co je změřené, co zbývá
-naposledy_overeno: 2026-12-04
+naposledy_overeno: 2026-12-07
 zralost: n/a (sledovací soubor)
 primarni_zdroje:
   - knowledge/platforma/cilova-architektura.md
@@ -111,6 +111,7 @@ Plán a měření: **[p4-provoz.md](p4-provoz.md)**. P4 nemá pevný checklist; 
 | P4-12 Repozitář per tenant (`tenants.yaml` `github_repo`, soukromé repo zákazníka místo veřejného `akczcz/adam`) + nasazení zakázky do Azure po H5 (executor → GitHub Actions `deploy-zakazka` → ACR + Azure Container Apps, stav zpět do ledgeru, bod `nasazeni`) | ✅ změřeno 2026-12-04 (`p4-12` 107/0/25/1 nad mock GitHub Actions; Terraform ACA nasazen, PAT pro obě repa ověřen; [p4-provoz.md](p4-provoz.md#p4-12-repozitář-per-tenant-a-nasazení-zakázky-do-azure-po-h5)); ✅ **ostře ověřeno 2026-12-04** eval scénářem 6 (S6-12040955 → Container App s `/health` 200, merge → URL 3 min; nálezy 24–29 v [eval-scenare.md](../organization/eval-scenare.md)) |
 
 ## Changelog
+- 2026-12-07: nálezy 24 a 26 ze scénáře 6 opraveny a ověřeny naostro (`s6-fix`), 25 opraveno v kódu – platforma připravena na demo 2026-12-11; detail v eval-scenare.md a p4-provoz.md.
 - 2026-12-04 (odpoledne): eval scénář 6 ostře Dokonceno (S6-12040955, tenant `demo`, aplikace „AI inventura skupiny“ běží v Azure Container Apps, 2,14 USD z 8) – P4-12 ověřeno naostro; před demem 2026-12-11 opravit nálezy 24–26 (cluster stop = FAILED, prázdné repo tenanta, ztracené schválení po Resume).
 - 2026-12-04 (noc): P4-12 změřeno (`p4-12` 107/0/25/1 – repo per tenant, nasazení po H5 a bod `nasazeni` nad mock GitHub Actions), Terraform ACA nasazen; zbývá ostrý běh scénáře 6.
 - 2026-12-04 (večer): P4-12 implementováno (repozitář per tenant, nasazení po H5 přes GitHub Actions do Azure Container Apps, bod `nasazeni`), neměřeno – měření `p4-12` po merge a `infra.yml`.
