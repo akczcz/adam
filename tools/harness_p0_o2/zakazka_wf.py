@@ -37,18 +37,21 @@ SLA_DEFAULT_S = {"klasifikace": 2 * 86400, "dialog": 2 * 86400, "H1": 2 * 86400,
 def h(s): return hashlib.sha256(s.encode()).hexdigest()[:16]
 
 
-def wait_with_sla(ctx: wf.DaprWorkflowContext, z, event_name, bod, t_out):
+def wait_with_sla(ctx: wf.DaprWorkflowContext, z, event_name, bod, t_out, ev=None):
     """when_any(event, timeout, SLA): SLA bodu = z['sla'][bod] nebo SLA_DEFAULT_S; překročení → sla_breach (eskalace, org.sla_events), čeká se dál;
-    timeout → None (pozastavení řeší volající). Úlohy ev/tm se po SLA timeru použijí znovu (durabletask je přeparentuje do nového when_any)."""
-    ev = ctx.wait_for_external_event(event_name); tm = ctx.create_timer(timedelta(seconds=t_out))
+    timeout → None (pozastavení řeší volající). Úlohy ev/tm se po SLA timeru použijí znovu (durabletask je přeparentuje do nového when_any).
+    `ev` = už existující úloha události (wait_or_pause po timeoutu): durabletask doručuje event PRVNÍ nevyřízené úloze téhož jména (FIFO) –
+    nová úloha při každém kole by nechala event spolknout osiřelou úlohou z předchozího kola (eval scénář 6, nález 26: schválení hned po Resume
+    bylo 2× „ztraceno“, prošlo až další v pořadí)."""
+    ev = ev if ev is not None else ctx.wait_for_external_event(event_name); tm = ctx.create_timer(timedelta(seconds=t_out))
     sla_s = float((z.get("sla") or {}).get(bod, SLA_DEFAULT_S.get(bod, 0)) or 0)
     sla = ctx.create_timer(timedelta(seconds=sla_s)) if 0 < sla_s < t_out else None
     winner = yield wf.when_any([ev, tm, sla] if sla is not None else [ev, tm])
     if sla is not None and winner == sla:
         yield ctx.call_activity("sla_breach", input={"z": z, "bod": bod, "sla_s": sla_s})
         winner = yield wf.when_any([ev, tm])
-    if winner == tm: return None
-    return ev.get_result() or {}
+    if winner == tm: return None, ev
+    return ev.get_result() or {}, ev
 
 
 def wait_or_pause(ctx: wf.DaprWorkflowContext, z, event_name, bod, t_out, timeout_event, wait_notify):
@@ -56,9 +59,10 @@ def wait_or_pause(ctx: wf.DaprWorkflowContext, z, event_name, bod, t_out, timeou
     i odvedená práce byly po hodině bez člověka nenávratně pryč (H4 má přitom SLA 1 den). Teď timeout = pauza (fail-closed, autonomie.md T5):
     ledger <timeout_event>, aktivita `pause_timeout` pozastaví instanci stejnou cestou jako Stop (STOP by=timeout, registr Pozastaveno), čekající
     event zůstává durable; po Resume člověka (karta zakázky / resume tenanta) se bod vystaví znovu (wait_notify → nový interrupt v GUI) a čeká dál.
-    Vrací data eventu (nikdy None)."""
+    Vrací data eventu (nikdy None). Nález 26 (scénář 6): jedna úloha události pro všechna kola čekání – viz wait_with_sla."""
+    ev = None
     while True:
-        data = yield from wait_with_sla(ctx, z, event_name, bod, t_out)
+        data, ev = yield from wait_with_sla(ctx, z, event_name, bod, t_out, ev)
         if data is not None: return data
         yield ctx.call_activity("notify", input={"event": timeout_event, "bod": bod, "zakazka": z["id"], "result": "pozastaveno", "resumable": True, "timeout_s": t_out})
         yield ctx.call_activity("pause_timeout", input={"z": z, "bod": bod, "timeout_s": t_out})

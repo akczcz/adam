@@ -3004,7 +3004,7 @@ def s6_flow(a, rep, http, led, APP, KC, dsn, kj, shots, zid=None):
     def J(r): return r.json() if r.status_code == 200 else {"http": r.status_code, "text": r.text[:160]}
     lm = J(http("GET", f"{APP}/_live/model", timeout=120)); lg = J(http("GET", f"{APP}/_live/github", params={"tenant": "demo"}, timeout=120))
     pre_ok = lm.get("ok") is True and lg.get("ok") is True and lg.get("repo") == repo_t
-    rep.add("S6a", "Scénář 6 – předletová kontrola: klíč modelu platí (alias live-<model> → 200, 1 token) a PAT z Key Vaultu vidí soukromé repo tenanta demo (GET /repos/akczcz/demo-ai-inventura přes gateway → 200); bez obou 200 se zakázka nezakládá (nic se neutratí)", "PASS" if pre_ok else "FAIL", {"model": lm, "github_demo": lg})
+    rep.add("S6a", "Scénář 6 – předletová kontrola: klíč modelu platí (alias live-<model> → 200, 1 token) a PAT z Key Vaultu vidí soukromé repo tenanta demo (GET /repos/akczcz/demo-ai-inventura přes gateway → 200); bez obou 200 se zakázka nezakládá (nic se neutratí)", "PASS" if pre_ok else "FAIL", {"model": lm, "github_demo": lg, "main_ref": lg.get("main"), "note": None if lg.get("main") else "repo tenanta bez větve main – publikace PR ho inicializuje README (nález 25)"})
     if not pre_ok:
         rep.add("S6b", "Scénář 6 – ostrý běh zakázky", "FAIL", {"reason": "předletová kontrola neprošla"}); return
     gui = {"zakazka": z, "resume_of": zid}; g = None; dlg = []; fin = {}; st = {}; nas = []; pubf = []; decided = []
