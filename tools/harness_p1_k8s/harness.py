@@ -2966,6 +2966,213 @@ def live_flow(a, rep, http, led, APP, KC, dsn, kj, tag, shots):
             {"spent": spent, "agent_runs": runs, "pods": pods, "on_behalf_of": ag, "cost_sum_usd": round(cost_sum, 4), "model": a.model, "wall_s": round(time.time() - t_v, 1)})
 
 
+# ---------------------------------------------------------------------------------------------------------------------------------------
+# Eval scénář 6 (eval-scenare.md): zakázka pro holdingového zákazníka pod tenantem demo, soukromé repo, nasazení do Azure Container Apps po H5.
+S6_POPTAVKA = ("Vytvoř webovou aplikaci „AI inventura skupiny“ pro holding s 26 firmami. Uživatel vyplní za každý AI systém dotazník: název, firma "
+               "(číselník), účel, dodavatel modelu, zda zpracovává osobní údaje, zda rozhoduje o lidech (zaměstnanci, zákazníci, přístup ke službám), "
+               "zda jde o kritickou infrastrukturu, zda jde o biometrii nebo manipulaci chování. Aplikace deterministicky přiřadí profil podle AI Act: "
+               "zakázaná praktika (čl. 5), vysoce rizikový systém (příloha III – uveď bod), omezené riziko (čl. 50 transparentnost), minimální riziko. "
+               "Ke každému profilu vypíše povinnosti a termín účinnosti po nařízení Digital Omnibus (EU) 2026/1744: příloha III od 2. 12. 2027, "
+               "příloha I od 2. 8. 2028, čl. 50 od 2. 8. 2026. Záznamy ukládej do SQLite, seznam s filtrem per firma, export inventury do CSV. "
+               "Backend FastAPI, frontend bez frameworku (HTML + JS), testy pytest ≥ 15 případů včetně hraničních (kombinace odpovědí na hranici "
+               "profilů), Dockerfile (port 8080, bez rootu), README česky s postupem spuštění. Endpoint GET /health vrací 200 (používá ho nasazení). "
+               "Žádné závislosti mimo FastAPI, uvicorn a standardní knihovnu Pythonu. Po schválení nasadit jako veřejné demo do Azure.")
+S6_DIALOG = ("Jazyk UI: čeština. Bez přihlášení – veřejné demo bez reálných dat. Číselník firem: 26 položek, stačí názvy jako seznam v kódu "
+             "(Firma 01 … Firma 26). Export CSV: oddělovač ';', UTF-8 s BOM (Excel). Jeden uživatel, žádná souběžnost. Data POC se nemusí zachovat "
+             "při restartu. Rozpočet i termín výchozí. Co není v poptávce ani tady, rozhodni rozumně v duchu zadání a uveď to v zadání jako předpoklad.")
+
+
+def s6_flow(a, rep, http, led, APP, KC, dsn, kj, shots, zid=None):
+    """Eval scénář 6 (ostrý běh, platí se): zakázka tenanta demo z GUI jako člověk `demo` (flag live, rozpočet 8 USD, K1–K6 „ne“) → dialog Account
+    s připravenými odpověďmi → H1 → ADR + plán úkolů → H2 → Vývojář/Reviewer per úkol → PR do soukromého repa tenanta → H4 → merge → H5 →
+    deploy-executor → workflow deploy-zakazka (ACR + Container Apps) → DEPLOYED → Dokonceno. Selhání nasazení = bod `nasazeni`: jednou opakovat,
+    podruhé pozastavit. `zid` = pokračování existující zakázky (1. běh 2026-12-04: GUI se po 30 min bez aktivity člověka odhlásilo a harness ztratil
+    thread; po restartu clusteru je zakázka Pozastaveno → Obnovit běh z GUI a dokončit HITL). Ověření z runneru: veřejná URL aplikace (GET /health
+    a /), obraz v ACR s tagem merge SHA. Metriky: cena per role a celkem vs. rozpočet, čas, čekání na člověka, počet úkolů a kol review, merge → URL."""
+    import psycopg
+    sys.path.insert(0, str(HERE)); from gui_checks import Gui, ROLES
+    t_v = time.time(); z = zid or f"S6-{time.strftime('%m%d%H%M')}"; repo_t = "akczcz/demo-ai-inventura"
+    def K(e): return e.get("event") if e.get("kind") == "NOTIFY" else e.get("kind")
+    last_led = []
+    def L(z_):
+        nonlocal last_led
+        try:
+            r = http("GET", f"{APP}/_debug/ledger", params={"zakazka": z_}, timeout=60)
+            if r.status_code == 200: last_led = r.json()
+        except Exception: pass
+        return [e for e in last_led if e.get("zakazka") == z_]
+    def J(r): return r.json() if r.status_code == 200 else {"http": r.status_code, "text": r.text[:160]}
+    lm = J(http("GET", f"{APP}/_live/model", timeout=120)); lg = J(http("GET", f"{APP}/_live/github", params={"tenant": "demo"}, timeout=120))
+    pre_ok = lm.get("ok") is True and lg.get("ok") is True and lg.get("repo") == repo_t
+    rep.add("S6a", "Scénář 6 – předletová kontrola: klíč modelu platí (alias live-<model> → 200, 1 token) a PAT z Key Vaultu vidí soukromé repo tenanta demo (GET /repos/akczcz/demo-ai-inventura přes gateway → 200); bez obou 200 se zakázka nezakládá (nic se neutratí)", "PASS" if pre_ok else "FAIL", {"model": lm, "github_demo": lg})
+    if not pre_ok:
+        rep.add("S6b", "Scénář 6 – ostrý běh zakázky", "FAIL", {"reason": "předletová kontrola neprošla"}); return
+    gui = {"zakazka": z, "resume_of": zid}; g = None; dlg = []; fin = {}; st = {}; nas = []; pubf = []; decided = []
+    def status(z_):
+        r = http("GET", f"{APP}/zakazky/{z_}", timeout=15); return r.json() if r.status_code == 200 else {"status": f"http{r.status_code}"}
+    def tail(z_, n=25):   # 5. běh: po „publikace.retry“ GUI run doběhl (RUN_MAX_S 30 min, continues) bez interruptu a bez PR – z výsledku nebylo vidět, co orchestrátor dělal → kompaktní konec ledgeru zakázky do výsledku i logu
+        rows = []
+        for e in L(z_)[-n:]:
+            r = {"ts": time.strftime("%H:%M:%S", time.gmtime(float(e.get("ts") or 0))), "k": K(e)}
+            for k in ("bod", "role", "frm", "to", "publish_kind", "error", "result", "by", "n", "round", "verdict", "url", "number", "status", "after_timeout", "reason"):
+                if e.get(k) not in (None, "", [], {}): r[k] = str(e.get(k))[:140]
+            rows.append(r)
+        return rows
+    if zid: print(f"  s6 ledger {z} (konec, před GUI): {json.dumps(tail(z), ensure_ascii=False)}")
+    REASONS = {"H1": "Zadání odpovídá poptávce scénáře 6 (AI inventura skupiny, deterministická klasifikace podle AI Act, FastAPI + SQLite + CSV, Dockerfile, testy, README) – schvaluji vstup zakázky za zadavatele.",
+               "H4": "Review úkolů bez nevyřešených vad podle karty, PR mění jen zakazky/<id>/ v soukromém repu tenanta demo – schvaluji merge (N1).",
+               "H5": "Veřejné demo bez dat v Azure Container Apps (consumption, scale-to-zero), úklid po demu – schvaluji nasazení (N2)."}
+    def no_idle():   # harness drží GUI otevřené hodiny bez myši/kláves; člověk by byl aktivní – idle odhlášení (P4-5, 30 min) jen pro tento prohlížeč vypnout
+        try: g.page.evaluate("sessionStorage.setItem('agui_idle_s','86400')")
+        except Exception: pass
+    def relogin(where):
+        gui.setdefault("relogins", []).append({"t": time.strftime("%H:%M:%S"), "where": where[:120]})
+        try:
+            if g.keepalive: g.keepalive()
+        except Exception: pass
+        try:
+            g.goto("#/"); g.page.wait_for_timeout(1500); no_idle()
+            if g.t("login-submit").count(): g.login("demo", hpw("demo")); no_idle()
+            g.open_thread(z)
+        except Exception as e: gui.setdefault("relogin_errors", []).append(f"{type(e).__name__}: {str(e)[:120]}")
+    def relogin_401(where):   # 2. běh: po ~1 h bez HTTP provozu GUI refresh tokenu selhal (SSO session idle Keycloaku), GUI token zahodilo → run „401: chybí token“ natrvalo
+        gui.setdefault("relogins", []).append({"t": time.strftime("%H:%M:%S"), "where": where[:120]})
+        try:
+            g.relogin(); no_idle(); g.open_thread(z)
+            if g.t("mandat-renew").count(): gui.setdefault("mandat_renew", []).append(g.mandat_renew().get("msg"))   # mandát držitele mohl mezitím vypršet – obnoví jen člověk
+        except Exception as e: gui.setdefault("relogin_errors", []).append(f"{type(e).__name__}: {str(e)[:120]}")
+    def wait_any(timeout):
+        t0 = time.time()
+        while True:
+            try: r = g.wait_any_interrupt(min(120, max(1, timeout - (time.time() - t0))))
+            except Exception as e: relogin(f"wait_any: {type(e).__name__}: {str(e)[:80]}"); r = {"kind": None, "bod": None, "run_status": ""}
+            if r.get("kind") or r.get("run_status") in ("finished", "cancelled") or time.time() - t0 >= timeout: r["waited_s"] = round(time.time() - t0, 1); return r
+            if r.get("run_status") == "error" and str(r.get("error") or "").strip().startswith("401"): relogin_401(f"run error: {str(r.get('error'))[:60]}"); continue
+            if not r.get("run_status") and g.t("login-submit").count(): relogin("login page shown")
+            try: g.page.mouse.move(200 + int(time.time()) % 50, 300)   # aktivita člověka pro idle hlídač GUI
+            except Exception: pass
+            try: http("GET", f"{APP}/health", timeout=10)
+            except Exception: pass
+    try:
+        g = Gui(gui_base(APP), shots=shots / "s6").open(); g.keepalive = lambda: http("GET", f"{APP}/health", timeout=10); t1 = time.time()
+        no_idle(); g.login("demo", hpw("demo")); no_idle()
+        if zid:
+            try: gui["open"] = g.open_thread(z)
+            except Exception as e: gui["open"] = {"error": f"{type(e).__name__}: {str(e)[:120]}"}; g.goto(f"#/t/{z}"); g.page.wait_for_timeout(3000)
+            st0 = status(z); gui["status_before"] = st0.get("status")
+            if st0.get("status") in ("FAILED", "COMPLETED", "TERMINATED") or str(st0.get("status", "")).startswith("http"):   # nelze pokračovat → nová zakázka (stejný běh)
+                gui["resume_impossible"] = {"status": st0.get("status"), "failure": st0.get("failure")}; zid = None; z = f"S6-{time.strftime('%m%d%H%M')}"; gui["zakazka"] = z
+                gui["create"] = g.create_thread(z, S6_POPTAVKA, budget=8, live=True)
+            elif st0.get("status") == "SUSPENDED" or g.t("resume-button").count():
+                g.t("resume-button").wait_for(timeout=30_000); g.t("resume-button").click(); g.t("resume-reason").fill("Pokračování scénáře 6 po restartu clusteru (1. běh přerušen odhlášením GUI harnessu, ne chybou firmy).")
+                rid0 = g.t("run-id").inner_text(); g.t("resume-confirm").click()
+                g.page.wait_for_function(f"document.querySelector('[data-testid=run-id]') && document.querySelector('[data-testid=run-id]').textContent !== {json.dumps(rid0)}", timeout=60_000); g.shot("s6-resumed"); gui["resumed"] = True
+        else:
+            gui["create"] = g.create_thread(z, S6_POPTAVKA, budget=8, live=True)
+        deadline = time.time() + 4 * 3600
+        while time.time() < deadline:
+            w = wait_any(5400)
+            if not w.get("kind"):
+                gui["last_wait"] = {k: w.get(k) for k in ("run_status", "waited_s", "error")}
+                st_now = status(z)
+                if w.get("run_status") == "finished" and st_now.get("status") == "RUNNING":   # AG-UI run je jen pohled (RUN_MAX_S 30 min → RUN_FINISHED continues) – člověk thread otevře znovu; instance běží dál
+                    gui.setdefault("continues", []).append({"t": time.strftime("%H:%M:%S"), "waited_s": w.get("waited_s"), "tail": tail(z, 6)}); print(f"  s6 run continues ({len(gui['continues'])}×): {json.dumps(gui['continues'][-1], ensure_ascii=False)}")
+                    if len(gui["continues"]) > 8: break
+                    try: g.open_thread(z)
+                    except Exception as e: relogin(f"continues: {type(e).__name__}: {str(e)[:80]}")
+                    continue
+                break
+            bod = w.get("bod")
+            if w.get("kind") == "dialog":
+                if len(dlg) >= 3: gui["dialog_limit"] = True; break
+                dlg.append(g.answer_dialog(S6_DIALOG)); continue
+            if bod == "H2":
+                adr = next((e for e in L(z) if e.get("kind") == "HANDOFF" and e.get("frm") == "architekt"), {})
+                gui["plan"] = {"tasks": adr.get("tasks"), "plan": adr.get("plan"), "retried": adr.get("retried")}
+                gui["H2"] = g.decide(f"ADR s variantami a plán {len(adr.get('tasks') or [])} úkolů odpovídají zadání a rozpočtu 8 USD; otevřené otázky rozhodnuty v dialogu (čeština, bez přihlášení, 26 firem v kódu, CSV ; UTF-8 BOM) – schvaluji návrh."); decided.append(bod); continue
+            if bod in REASONS:
+                if bod in decided: gui.setdefault("repeated_bod", []).append(bod)
+                gui[bod] = g.decide(REASONS[bod]); decided.append(bod); continue
+            if bod == "publikace":   # P4-3: publikace na GitHub selhala (3. běh: po Obnovit běh zakázky pozastavené restartem clusteru) → opakovat, nejvýš 3×
+                pf = next((e for e in reversed(L(z)) if K(e) == "PUBLISH_FAILED"), {}); pubf.append({**{k: pf.get(k) for k in ("publish_kind", "error", "live")}, "ts": time.strftime("%H:%M:%S", time.gmtime(float(pf.get("ts") or 0))), "t": time.strftime("%H:%M:%S")})   # ts = kdy publikace selhala (po Resume je PUBLISH_FAILED starý: bod se po timeoutu vystavuje znovu)
+                if len(pubf) <= 3: gui[f"publikace_retry_{len(pubf)}"] = g.decide(f"Publikace {pf.get('publish_kind') or ''} selhala ({str(pf.get('error') or '')[:100]}) – opakuji (publikace.retry)."); continue
+                gui["publikace_reject"] = g.decide("Publikace selhala opakovaně – pozastavuji zakázku.", decision="reject"); break
+            if bod == "nasazeni":
+                df = next((e for e in reversed(L(z)) if K(e) == "DEPLOY_FAILED"), {}); nas.append({k: df.get(k) for k in ("error", "run_url", "conclusion")})
+                if len(nas) == 1: gui["nasazeni_retry"] = g.decide(f"Nasazení selhalo ({str(df.get('error') or '')[:120]}) – opakuji jednou (deploy.retry)."); continue
+                gui["nasazeni_reject"] = g.decide("Nasazení selhalo i při opakování – pozastavuji; merge zůstává, nic veřejně neběží.", decision="reject"); break
+            gui.setdefault("unexpected_interrupts", []).append({"kind": w.get("kind"), "bod": bod}); break
+        fin = g.wait_finished(600); st = status(z); g.shot("s6-done")
+        gui["wall_s"] = round(time.time() - t1, 1); gui["decided"] = decided
+    except Exception as e: gui["error"] = f"{type(e).__name__}: {str(e)[:300]}"; gui["decided"] = decided
+    try:
+        if g: g.close()
+    except Exception: pass
+    try: st = st or status(z)
+    except Exception: pass
+    Lz = L(z); out = (st.get("output") or {})
+    pub = {e.get("publish_kind"): e for e in Lz if K(e) == "PUBLISHED"}
+    issue, pr, merge = pub.get("issue") or {}, pub.get("pull_request") or {}, pub.get("merge") or {}
+    dep = next((e for e in reversed(Lz) if K(e) == "DEPLOYED"), {})
+    url = dep.get("url") or out.get("deploy_url")
+    def probe(u):
+        try:
+            r = httpx.get(u, timeout=60, follow_redirects=True); return {"status": r.status_code, "bytes": len(r.content), "ct": r.headers.get("content-type", "")[:40]}
+        except Exception as e: return {"status": None, "error": f"{type(e).__name__}: {str(e)[:120]}"}
+    public = {}
+    if url:
+        for i in range(6):   # studený start scale-to-zero
+            public = {"health": probe(f"{url}/health"), "root": probe(f"{url}/")}
+            if public["health"].get("status") == 200 and public["root"].get("status") == 200: break
+            time.sleep(10)
+    acr = {}
+    if a.acr:
+        r = sh(["az", "acr", "repository", "show-tags", "-n", a.acr.split(".")[0], "--repository", f"zakazky/{z.lower()}", "-o", "json"], timeout=120)
+        try: acr = {"tags": json.loads(r.stdout or "[]"), "rc": r.returncode, "err": (r.stderr or "")[:200]}
+        except ValueError: acr = {"rc": r.returncode, "err": (r.stderr or "")[:200]}
+    # 6. běh (S6-12040955): `az acr repository show-tags` z runneru rc 1 (identita workflow má Contributor na RG = control plane; výpis tagů je data plane,
+    # AcrPull má jen identita Container App) → obraz s merge SHA dokládá i DEPLOYED.image z ledgeru (Container App ho stáhl a /health odpověděl 200)
+    img_ok = bool(merge.get("sha")) and ((merge.get("sha") or "")[:12] in " ".join(acr.get("tags") or []) or (dep.get("image") or "").endswith(f":{merge.get('sha')}"))
+    ok_b = out.get("stav") == "Dokonceno" and bool(url) and public.get("health", {}).get("status") == 200 and public.get("root", {}).get("status") == 200 \
+        and all(x.get("live") is True and x.get("repo") == repo_t for x in (issue, pr, merge)) and merge.get("merged") is True and bool(dep.get("run_url")) and img_ok
+    rep.add("S6b", "Scénář 6 – ostrý běh (člověk demo, GUI, HITL H1/H2/H4/H5 s důvodem): Dokonceno; issue → PR → merge s live=true v soukromém repu tenanta demo (ne v repu platformy); po H5 workflow deploy-zakazka → DEPLOYED s URL; z runneru GET /health i / na veřejné URL = 200; obraz zakázky v ACR s tagem merge SHA", "PASS" if ok_b else "FAIL",
+            {"zakazka": z, "final": {"stav": out.get("stav"), "bod": out.get("bod"), "status": st.get("status"), "failure": st.get("failure")}, "gui": {k: v for k, v in gui.items() if k != "create"}, "dialog_rounds": len(dlg),
+             "published": {k: {kk: v.get(kk) for kk in ("number", "url", "head_sha", "merged", "sha", "live", "repo")} for k, v in pub.items()}, "deployed": {k: dep.get(k) for k in ("url", "image", "run_url", "app")}, "nasazeni": nas, "publikace_failed": pubf or [{k: e.get(k) for k in ("publish_kind", "error")} for e in Lz if K(e) == "PUBLISH_FAILED"][-3:], "ledger_tail": tail(z), "public": public, "acr": acr})
+    # S6c: cena a čas – útrata z gateway (org.zakazky.spent_usd) vs. rozpočet 8 USD, náklady per role (AGENT_RUN), čekání na člověka, merge → URL
+    runs = [{"role": e.get("role"), "model": e.get("model"), "cost_usd": e.get("cost_usd"), "num_turns": e.get("num_turns"), "is_error": e.get("is_error"), "usage": {k: (e.get("usage") or {}).get(k) for k in ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")}} for e in Lz if K(e) == "AGENT_RUN"]
+    per_role = {}
+    for r_ in runs: per_role.setdefault(r_["role"], {"runs": 0, "cost_usd": 0.0, "turns": 0}); per_role[r_["role"]]["runs"] += 1; per_role[r_["role"]]["cost_usd"] = round(per_role[r_["role"]]["cost_usd"] + float(r_["cost_usd"] or 0), 4); per_role[r_["role"]]["turns"] += int(r_["num_turns"] or 0)
+    try:
+        with psycopg.connect(dsn("org"), autocommit=True, connect_timeout=10) as c:
+            row = c.execute("SELECT budget_usd, spent_usd, status, deploy_url FROM org.zakazky WHERE zakazka_id = %s", (z,)).fetchone()
+        spent = {"budget_usd": float(row[0]) if row and row[0] is not None else None, "spent_usd": float(row[1]) if row and row[1] is not None else None, "status": row[2] if row else None, "deploy_url": row[3] if row else None}
+    except Exception as e: spent = {"error": f"{type(e).__name__}: {str(e)[:160]}", "gui_state": (fin.get("state") or {}), "status_json": {k: st.get(k) for k in ("status", "spent_usd", "budget_usd", "output")}}
+    def ts(pred):
+        e = next((x for x in Lz if pred(x)), None); return e.get("ts") if e else None
+    t_start = ts(lambda e: K(e) == "ZAKAZKA_START"); t_end = (max((e.get("ts") or 0) for e in Lz) if Lz else None)
+    hitl = {}
+    for bod in ("H1", "H2", "H4", "H5", "nasazeni"):
+        w = ts(lambda e, b=bod: K(e) == "HITL_WAIT" and e.get("bod") == b); d = ts(lambda e, b=bod: K(e) in ("HITL_APPROVED", "HITL_REJECTED") and e.get("bod") == b)
+        if w and d: hitl[bod] = round(d - w, 1)
+    dialog_wait = sum((ts(lambda e, r=i: K(e) == "DIALOG_ANSWER" and e.get("round") == r) or 0) - (ts(lambda e, r=i: K(e) == "DIALOG_WAIT" and e.get("round") == r) or 0) for i in range(1, len(dlg) + 1))
+    t_merge = merge.get("ts"); t_dep = dep.get("ts"); t_disp = ts(lambda e: K(e) == "DEPLOY_DISPATCHED")
+    pauses = [{k: e.get(k) for k in ("ts", "reason", "by")} for e in Lz if K(e) in ("STOP", "RESUME", "HITL_TIMEOUT")]
+    rep.add("S6c", "Scénář 6 – cena a čas: útrata zakázky z ledgeru gateway vs. rozpočet 8 USD, náklady a kola per role (Agent SDK), čas celkem a čekání na člověka (HITL + dialog), čas merge → DEPLOYED (URL 200 ověřuje workflow)", "INFO",
+            {"spent": spent, "per_role": per_role, "cost_sum_usd": round(sum(float(r_["cost_usd"] or 0) for r_ in runs), 4), "runs": runs, "model": a.model, "pauses": pauses,
+             "time": {"total_s": round((t_end or 0) - (t_start or 0), 1) if t_start and t_end else None, "human_wait_s": round(sum(hitl.values()) + max(dialog_wait, 0), 1), "hitl_s": hitl, "dialog_wait_s": round(max(dialog_wait, 0), 1),
+                      "merge_to_dispatch_s": round(t_disp - t_merge, 1) if t_merge and t_disp else None, "merge_to_deployed_s": round(t_dep - t_merge, 1) if t_merge and t_dep else None, "wall_s": round(time.time() - t_v, 1)}})
+    # S6d: kvalita procesu – úkoly z plánu a kolik prošlo napoprvé, kola review, nevyřešené verdikty, odmítnutí PDP/nástrojů, soubory PR
+    starts = [e for e in Lz if K(e) == "TASK_START"]; loops = [e for e in Lz if K(e) == "REVIEW_LOOP"]; unres = [e for e in Lz if K(e) == "REVIEW_UNRESOLVED"]
+    hv = [e for e in Lz if e.get("kind") == "HANDOFF" and e.get("frm") == "vyvojar"]; hr = [e for e in Lz if e.get("kind") == "HANDOFF" and e.get("frm") == "reviewer"]
+    denies = [e for e in Lz if e.get("kind") == "PDP" and e.get("allow") is False]; tools_denied = [e for e in Lz if e.get("kind") == "TOOL" and (e.get("denied") or e.get("allow") is False)]
+    files = sorted({str(f) for e in Lz if K(e) == "AGENT_RUN" and e.get("role") == "vyvojar" and isinstance(e.get("files"), list) for f in e.get("files")} | {str(f) for e in hv if isinstance(e.get("files"), list) for f in e.get("files")})
+    plan = gui.get("plan") or {"tasks": next((e.get("tasks") for e in Lz if e.get("kind") == "HANDOFF" and e.get("frm") == "architekt"), None)}
+    rep.add("S6d", "Scénář 6 – proces: úkoly plánu (čekáno 4), kolik prošlo review napoprvé, kola review a nevyřešené verdikty, odmítnutí PDP/nástrojů, soubory v PR (Dockerfile, testy, README), pokusy o opakování nasazení", "INFO",
+            {"plan_tasks": plan, "task_starts": [{k: e.get(k) for k in ("n", "total", "nazev")} for e in starts], "review_loops": [{k: e.get(k) for k in ("task", "round", "verdict")} for e in loops], "review_unresolved": [{k: e.get(k) for k in ("task", "rounds", "verdict")} for e in unres],
+             "first_pass_tasks": len(starts) - len({e.get("task") for e in loops}), "reviewer_verdicts": [{k: e.get(k) for k in ("task", "round", "verdict", "files")} for e in hr], "vyvojar_handoffs": [{k: e.get(k) for k in ("task", "round", "files", "error")} for e in hv], "pdp_deny": len(denies), "tools_denied": len(tools_denied),
+             "files": files[:60], "has": {"dockerfile": any(f.endswith("Dockerfile") for f in files), "tests": any("test" in f.lower() and f.endswith(".py") for f in files), "readme": any(f.lower().endswith("readme.md") for f in files)}, "nasazeni_retries": len(nas)})
+
+
 def e11_checks(a, rep, http, kj, secret, ca_file, pg_host, pg_pw, pg_via, pg_ep, pg_tls, since_iso):
     """E11 (P3-6): TLS zbytku datové vrstvy uvnitř clusteru – ClickHouse (https 8443, native 9440) a OTEL Collector (OTLP gRPC/HTTP s TLS) z interní CA,
     plaintext porty pryč; Postgres Flexible Server s sslmode=verify-full (host = FQDN, rooty Azure v bundle platform-ca) u všech klientů."""
@@ -3232,7 +3439,7 @@ def step_live(a, rep, env):
     return step_p2_1(a, rep, env, images=True, identity=True, egress=True, gui=True, live=True)
 
 
-def step_p2_1(a, rep, env, images=False, registry=False, identity=False, egress=False, finops=False, gui=False, tenant=False, gov=False, klas=False, o3=False, e3=False, e4=False, e1=False, e2=False, e6=False, e7=False, e8=False, e9=False, e10=False, e11=False, e12=False, e13=False, m1=False, l1=False, live=False, l2=False, n1=False, n2=False, q1=False, r1=False, r2=False, r3=False, n3=False, v2=False, n4=False):
+def step_p2_1(a, rep, env, images=False, registry=False, identity=False, egress=False, finops=False, gui=False, tenant=False, gov=False, klas=False, o3=False, e3=False, e4=False, e1=False, e2=False, e6=False, e7=False, e8=False, e9=False, e10=False, e11=False, e12=False, e13=False, m1=False, l1=False, live=False, l2=False, n1=False, n2=False, q1=False, r1=False, r2=False, r3=False, n3=False, v2=False, n4=False, s6=False):
     """P2-1 na AKS (nahrazuje p1-6): konfigurace gateway a rolegen build z Gitu přes Flux (infra/k8s/rolegen), klíče role × zakázka vydává aplikace;
     harness dodává jen tajemství. Checky P21a–h = P16a–h + ověření původu konfigurace a vydaných klíčů.
     gui (P3-1, U-1): zakázka se místo GitHub HITL řídí z GUI v prohlížeči (Playwright, gui_checks.py) – přihlášení Keycloak, založení, schválení
@@ -3658,6 +3865,7 @@ def step_p2_1(a, rep, env, images=False, registry=False, identity=False, egress=
         if n4: n4_flow(a, rep, http, led, APP, GHS, dsn, zid[:-2])   # P4-12: repozitář per tenant (N5a–c) + nasazení po H5 (N4a–c) nad mock GitHubem
         if l1: l1_flow(a, rep, http, led, APP, KC, kj, zid[:-2], LOGS / "gui-shots", l2=l2)   # P4-2 L1: zapojení ostrého běhu bez tajemství (živé API 401, GitHub 401, flag live viditelně); P4-3 L2: bez catch-all mocku, GC klíčů + reissue
         if live: live_flow(a, rep, http, led, APP, KC, dsn, kj, zid[:-2], LOGS / "gui-shots")   # P4-2 ostrý běh: živý model + skutečný GitHub (jen p4-2-live, platí se)
+        if s6: s6_flow(a, rep, http, led, APP, KC, dsn, kj, LOGS / "gui-shots", zid=a.s6_zakazka or None)   # eval scénář 6: ostrý běh zakázky tenanta demo s nasazením do Azure (jen --step s6, platí se)
         if e11: e11b_check(a, rep, ca_file, t_bao0)   # P3-6 E11b: spany gateway i paměti přes TLS – až po LLM provozu rolí
         rep.add("P21b2", "Klíče gateway role × zakázka vydala aplikace při prvním běhu role (ne harness): hash + rozpočty z rolegen šablony do ConfigMapy agentgateway-keys (sidecar config-merge → hot reload), hodnoty do Secretu zakazka-keys-<id>; rozpočty Block 24h == knowledge/organization/roles/*.yaml; gateway klíč přijala (sonda 401 → 200)", "PASS" if issued and issued.get("probe_status") == 200 and set(ROLE_CLIENTS) <= set(issued.get("roles", [])) and len(mine) >= 4 and all(got_block.get(r) == want_block.get(r) for r in ROLE_CLIENTS) and (sec_keys or issued.get("keys_source") == "openbao") else "FAIL", {"issued": {k: issued.get(k) for k in ("roles", "propagation_s", "probe_status", "total_s", "hashes")} if issued else None, "keys_in_configmap_for_zakazka": len(mine), "budgets_block_24h": {"cluster": got_block, "roles_yaml": want_block}, "secret": sec_keys or None})
 
@@ -3925,8 +4133,9 @@ def rotate_cli(a):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--step", choices=["p1-2", "p1-3", "p1-4", "p1-5", "p1-6", "p2-1", "p2-2", "p2-5", "p2-3", "p2-4", "p2-6", "p3-1", "p3-2", "p3-3", "p3-4", "p3-5", "p3-6", "p4-1", "p4-2", "p4-3", "p4-4", "p4-5", "p4-6", "p4-7", "p4-8", "p4-9", "p4-10", "p4-11", "p4-12", "p4-2-live"], default="p1-2")
+    ap.add_argument("--step", choices=["p1-2", "p1-3", "p1-4", "p1-5", "p1-6", "p2-1", "p2-2", "p2-5", "p2-3", "p2-4", "p2-6", "p3-1", "p3-2", "p3-3", "p3-4", "p3-5", "p3-6", "p4-1", "p4-2", "p4-3", "p4-4", "p4-5", "p4-6", "p4-7", "p4-8", "p4-9", "p4-10", "p4-11", "p4-12", "p4-2-live", "s6"], default="p1-2")
     ap.add_argument("--model", default="claude-haiku-4-5")
+    ap.add_argument("--s6-zakazka", default="", help="eval scénář 6: pokračovat existující zakázkou (Pozastaveno → Obnovit běh z GUI, dokončit HITL), ne zakládat novou")
     ap.add_argument("--dapr-bin-dir", default=os.getenv("DAPR_BIN_DIR", ""), help="p1-3: O-2 identity potřebuje lokální Dapr (placement, scheduler, daprd)")
     ap.add_argument("--kubectl", default=os.getenv("KUBECTL", shutil.which("kubectl") or ""))
     ap.add_argument("--kind", default=os.getenv("KIND", shutil.which("kind") or ""))
@@ -3947,7 +4156,7 @@ def main():
         assert a.kubectl, "chybí KUBECTL"
         for d in (RESULTS, LOGS): d.mkdir(parents=True, exist_ok=True)
         sys.exit(rotate_cli(a))
-    if not a.kubectl or (a.step not in ("p1-6", "p2-1", "p2-2", "p2-5", "p2-3", "p2-4", "p2-6", "p3-1", "p3-2", "p3-3", "p3-4", "p3-5", "p3-6", "p4-1", "p4-2", "p4-3", "p4-4", "p4-5", "p4-6", "p4-7", "p4-8", "p4-9", "p4-10", "p4-11", "p4-12", "p4-2-live") and not (a.opa_bin and a.agentgateway_bin)):
+    if not a.kubectl or (a.step not in ("p1-6", "p2-1", "p2-2", "p2-5", "p2-3", "p2-4", "p2-6", "p3-1", "p3-2", "p3-3", "p3-4", "p3-5", "p3-6", "p4-1", "p4-2", "p4-3", "p4-4", "p4-5", "p4-6", "p4-7", "p4-8", "p4-9", "p4-10", "p4-11", "p4-12", "p4-2-live", "s6") and not (a.opa_bin and a.agentgateway_bin)):
         print("chybí KUBECTL, OPA_BIN nebo AGENTGATEWAY_BIN"); sys.exit(2)
     for d in (RESULTS, LOGS): d.mkdir(parents=True, exist_ok=True)
     env = {k: v for k, v in os.environ.items() if k.lower() not in ("anthropic_base_url",)}
@@ -3975,7 +4184,8 @@ def main():
      "p4-10": lambda a, rep, env: step_p2_1(a, rep, env, images=True, identity=True, egress=True, gui=True, tenant=True, gov=True, klas=True, o3=True, e3=True, e4=True, e1=True, e2=True, e6=True, e7=True, e8=True, e9=True, e10=True, e11=True, e12=True, e13=True, m1=True, l1=True, l2=True, n1=True, n2=True, q1=True, r1=True, r2=True, r3=True, n3=True),   # P4-10: p4-9 + N3a–c (pojmenovaný tunnel + Cloudflare Access; SKIP bez nasazení)
      "p4-11": lambda a, rep, env: step_p2_1(a, rep, env, images=True, identity=True, egress=True, gui=True, tenant=True, gov=True, klas=True, o3=True, e3=True, e4=True, e1=True, e2=True, e6=True, e7=True, e8=True, e9=True, e10=True, e11=True, e12=True, e13=True, m1=True, l1=True, l2=True, n1=True, n2=True, q1=True, r1=True, r2=True, r3=True, n3=True, v2=True),   # P4-11: p4-10 + V2a–c (úkoly z plánu ADR, smyčka review)
      "p4-12": lambda a, rep, env: step_p2_1(a, rep, env, images=True, identity=True, egress=True, gui=True, tenant=True, gov=True, klas=True, o3=True, e3=True, e4=True, e1=True, e2=True, e6=True, e7=True, e8=True, e9=True, e10=True, e11=True, e12=True, e13=True, m1=True, l1=True, l2=True, n1=True, n2=True, q1=True, r1=True, r2=True, r3=True, n3=True, v2=True, n4=True),   # P4-12: p4-11 + N5a–c (repozitář per tenant) + N4a–c (nasazení po H5, mock GitHub Actions)
-     "p4-2-live": lambda a, rep, env: step_live(a, rep, env)}[a.step](a, rep, env)   # p4-2-live: ostrý běh (živý model + skutečný GitHub) – jen na vyžádání, platí se   # p3-1: GUI řídí zakázku; registry/finops checky (P25/P26) jsou v p2-6   # p1-6 = alias (od P2-1 je konfigurace z Gitu)
+     "p4-2-live": lambda a, rep, env: step_live(a, rep, env),
+     "s6": lambda a, rep, env: step_p2_1(a, rep, env, images=True, identity=True, egress=True, gui=True, s6=True)}[a.step](a, rep, env)   # s6: eval scénář 6 – ostrý běh zakázky tenanta demo s nasazením do Azure Container Apps (platí se, jen na pokyn)   # p4-2-live: ostrý běh (živý model + skutečný GitHub) – jen na vyžádání, platí se   # p3-1: GUI řídí zakázku; registry/finops checky (P25/P26) jsou v p2-6   # p1-6 = alias (od P2-1 je konfigurace z Gitu)
     out = RESULTS / f"{a.step}-{time.strftime('%Y%m%d-%H%M%S')}.json"
     out.write_text(json.dumps({"meta": {"started": time.strftime("%Y-%m-%dT%H:%M:%S"), "step": a.step, "context": a.context, "kind": sh([a.kind, "version"]).stdout.strip() if a.kind else None, "images": IMAGES}, "checks": rep.checks}, ensure_ascii=False, indent=1))
     n = {s: sum(1 for c in rep.checks if c["status"] == s) for s in ("PASS", "FAIL", "INFO", "SKIP")}
