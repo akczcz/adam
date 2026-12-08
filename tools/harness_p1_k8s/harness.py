@@ -2982,6 +2982,91 @@ S6_DIALOG = ("Jazyk UI: čeština. Bez přihlášení – veřejné demo bez re�
              "při restartu. Rozpočet i termín výchozí. Co není v poptávce ani tady, rozhodni rozumně v duchu zadání a uveď to v zadání jako předpoklad.")
 
 
+def fix6_flow(a, rep, http, led, APP):
+    """Ověření oprav nálezů 24 a 26 ze scénáře 6 naostro v clusteru (mock model, mock GitHub – nic se neplatí), bez GUI (interní API):
+    F26: bod H1 s timeoutem 30 s → pauza (STOP by=timeout) → Resume → schválení HNED po Resume musí projít (HITL_APPROVED), ne zmizet
+         (před opravou spolkla event osiřelá úloha wait_for_external_event z předchozího kola – durabletask FIFO).
+    F24: zakázka v běhu Vývojáře → POST /_admin/pause-running (cesta cluster.yml stop) → zakázka SUSPENDED (pody rolí ukončeny s checkpointem,
+         ledger CLUSTER_STOP) → Resume → role běží znovu (ROLE_STOPPED rerun_after_resume), instance není FAILED.
+    Nález 25 (prázdné repo tenanta) tu ověřit nejde – mock GitHub prázdné repo neumí a skutečné repo tenanta už main má."""
+    tag = time.strftime("%m%d%H%M")
+    def L(z_): return [e for e in led() if e.get("zakazka") == z_]
+    def K(e): return e.get("event") if e.get("kind") == "NOTIFY" else e.get("kind")
+    def status(z_):
+        r = http("GET", f"{APP}/zakazky/{z_}", timeout=15); return r.json() if r.status_code == 200 else {"status": f"http{r.status_code}"}
+    def wait_ev(z_, pred, timeout):
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            hit = next((e for e in reversed(L(z_)) if pred(e)), None)
+            if hit: return hit
+            time.sleep(3)
+        return None
+    def wait_status(z_, want, timeout):
+        t0 = time.time(); st = {}
+        while time.time() - t0 < timeout:
+            st = status(z_)
+            if st.get("status") in want: return st
+            time.sleep(3)
+        return st
+    def approve(z_, bod, hh, reason): return http("POST", f"{APP}/zakazky/{z_}/approve/{bod}", json={"by": "harness-human", "by_kind": "human", "artifact_hash": hh, "exp_s": 86400, "reason": reason}, timeout=20)
+    def answer_dialog(z_): return http("POST", f"{APP}/zakazky/{z_}/dialog", json={"by": "harness-human", "answer": "Stačí jeden soubor NOTES.md v adresáři zakázky; rozpočet i termín výchozí."}, timeout=15)   # mock Account se v 1. kole vždy ptá (P3-3) – bez odpovědi by bod dialog vypršel místo H1
+    # ---- F26 ----
+    z1 = f"F26-{tag}"; d = {"zakazka": z1}; t0 = time.time()
+    http("POST", f"{APP}/zakazky", json={"id": z1, "poptavka": f"Přidej do repa platformy soubor zakazky/{z1}/NOTES.md (ověření nálezu 26: schválení hned po Resume).", "hitl_timeout_s": 30, "budget_timeout_s": 600, "klasifikace": KLAS_NO}, timeout=15)
+    w0 = wait_ev(z1, lambda e: K(e) in ("DIALOG_WAIT", "HITL_WAIT"), 300); d["first_wait"] = K(w0) if w0 else None
+    if w0 and K(w0) == "DIALOG_WAIT": d["dialog_http"] = answer_dialog(z1).status_code
+    w1 = wait_ev(z1, lambda e: K(e) == "HITL_WAIT" and e.get("bod") == "H1", 300); d["hitl_wait_h1_s"] = round(time.time() - t0, 1)
+    tmo = wait_ev(z1, lambda e: K(e) == "HITL_TIMEOUT" and e.get("bod") == "H1", 120) if w1 else None
+    st1 = wait_status(z1, {"SUSPENDED", "COMPLETED", "FAILED"}, 120) if tmo else status(z1); d["after_timeout"] = {"status": st1.get("status"), "stop": next(({k: e.get(k) for k in ("by", "reason")} for e in reversed(L(z1)) if e.get("kind") == "STOP"), None)}
+    ok1 = False
+    if st1.get("status") == "SUSPENDED":
+        n_raised0 = len([e for e in L(z1) if e.get("kind") == "APPROVAL_RAISED" and e.get("bod") == "H1"])
+        r_ = http("POST", f"{APP}/zakazky/{z1}/resume", json={"by": "harness-human", "by_kind": "human", "reason": "F26: obnova po timeoutu H1, schválení následuje hned."}, timeout=60); d["resume"] = r_.json() if r_.status_code == 200 else {"http": r_.status_code, "text": r_.text[:160]}
+        t_a = time.time(); ra = approve(z1, "H1", w1.get("artifact_hash"), "F26: schválení hned po Resume (nález 26 – dřív se ztratilo)."); d["approve_http"] = ra.status_code
+        ap = wait_ev(z1, lambda e: K(e) == "HITL_APPROVED" and e.get("bod") == "H1", 120); d["hitl_approved_s"] = round(time.time() - t_a, 1) if ap else None
+        n_raised = len([e for e in L(z1) if e.get("kind") == "APPROVAL_RAISED" and e.get("bod") == "H1"]); d["approvals_raised_h1"] = n_raised
+        d["verify"] = next(({k: e.get(k) for k in ("valid", "by")} for e in reversed(L(z1)) if e.get("kind") == "VERIFY" and e.get("bod") == "H1"), None)
+        d["after_approve"] = wait_status(z1, {"RUNNING"}, 30).get("status")
+        ok1 = bool(ap) and n_raised == n_raised0 + 1 and (d["verify"] or {}).get("valid") is True
+        try: http("POST", f"{APP}/zakazky/{z1}/stop", json={"by": "harness-human", "reason": "F26 hotovo – úklid"}, timeout=120)
+        except Exception: pass
+    d["ledger_tail"] = [{"ts": time.strftime("%H:%M:%S", time.gmtime(float(e.get("ts") or 0))), "k": K(e), "bod": e.get("bod"), "by": e.get("by"), "after_timeout": e.get("after_timeout")} for e in L(z1)[-14:]]
+    rep.add("F26", "Nález 26 (scénář 6): bod H1 s timeoutem 30 s → HITL_TIMEOUT → Pozastaveno (STOP by=timeout) → Resume → schválení vznesené HNED po Resume projde (VERIFY valid, HITL_APPROVED, jediný APPROVAL_RAISED) – orchestrátor drží jednu úlohu události přes kola čekání (durabletask doručuje event první nevyřízené úloze jména)", "PASS" if ok1 else "FAIL", d)
+    # ---- F24 ----
+    z2 = f"F24-{tag}"; d2 = {"zakazka": z2}; t0 = time.time()
+    http("POST", f"{APP}/zakazky", json={"id": z2, "poptavka": f"Přidej do repa platformy soubor zakazky/{z2}/NOTES.md (ověření nálezu 24: pozastavení před vypnutím clusteru).", "hitl_timeout_s": 900, "budget_timeout_s": 900, "klasifikace": KLAS_NO}, timeout=15)
+    done = set(); pod = None
+    while time.time() - t0 < 600:
+        Lz = L(z2)
+        for e in Lz:
+            if K(e) == "DIALOG_WAIT" and "dialog" not in done: answer_dialog(z2); done.add("dialog")
+            if K(e) == "HITL_WAIT" and e.get("bod") in ("H1", "H2") and e["bod"] not in done:
+                approve(z2, e["bod"], e.get("artifact_hash"), f"F24: {e['bod']} schváleno harnessem, cíl = běh Vývojáře."); done.add(e["bod"])
+        # ROLE_POD (phase) vzniká až po doběhnutí podu – mock Vývojář běží ~40 s, proto pod v běhu = ROLE_POD_CREATE bez následného ROLE_POD téhož podu
+        pod = next((e for e in reversed(Lz) if e.get("kind") == "ROLE_POD_CREATE" and e.get("role") == "vyvojar" and not any(x.get("kind") == "ROLE_POD" and x.get("pod") == e.get("pod") for x in Lz)), None)
+        if pod: break
+        time.sleep(1.5)
+    d2["approved"] = sorted(done); d2["vyvojar_pod"] = {"pod": pod.get("pod"), "created_s": round(time.time() - t0, 1)} if pod else None
+    ok2 = False
+    if pod:
+        time.sleep(3)
+        r_ = http("POST", f"{APP}/_admin/pause-running", json={"by": "harness-cluster-stop", "reason": "F24: simulace cluster.yml stop (nález 24)"}, timeout=300); pr_ = r_.json() if r_.status_code == 200 else {"http": r_.status_code, "text": r_.text[:200]}
+        mine = next((o for o in (pr_.get("zakazky") or []) if o.get("zakazka") == z2), None); d2["pause_running"] = {"http": r_.status_code, "mine": mine, "n": len(pr_.get("zakazky") or [])}
+        st2 = wait_status(z2, {"SUSPENDED", "COMPLETED", "FAILED"}, 120); d2["after_pause"] = st2.get("status")
+        d2["cluster_stop_led"] = next(({"zakazky": e.get("zakazky"), "by": e.get("by")} for e in reversed(led()) if e.get("kind") == "CLUSTER_STOP"), None)
+        d2["pod_killed"] = next(({"pods": e.get("pods")} for e in reversed(L(z2)) if e.get("kind") == "ROLE_POD_KILLED"), None); d2["checkpoint"] = next(({"files": e.get("files")} for e in reversed(L(z2)) if e.get("kind") == "ROLE_CHECKPOINT"), None)
+        if st2.get("status") == "SUSPENDED":
+            r_ = http("POST", f"{APP}/zakazky/{z2}/resume", json={"by": "harness-human", "by_kind": "human", "reason": "F24: obnova po (simulovaném) vypnutí clusteru."}, timeout=60); d2["resume"] = r_.json() if r_.status_code == 200 else {"http": r_.status_code}
+            rs = wait_ev(z2, lambda e: K(e) == "ROLE_STOPPED" and e.get("role") == "vyvojar", 120); d2["role_stopped"] = {k: rs.get(k) for k in ("attempt", "result")} if rs else None
+            pod2 = wait_ev(z2, lambda e: e.get("kind") == "ROLE_POD" and e.get("role") == "vyvojar" and e.get("pod") != (pod or {}).get("pod"), 300); d2["vyvojar_pod_after_resume"] = {k: pod2.get(k) for k in ("pod", "phase")} if pod2 else None
+            st3 = status(z2); d2["after_resume"] = st3.get("status"); d2["failure"] = st3.get("failure")
+            ok2 = mine is not None and mine.get("stopped") is True and z2 in ((d2["cluster_stop_led"] or {}).get("zakazky") or []) and (rs or {}).get("result") == "rerun_after_resume" and pod2 is not None and st3.get("status") != "FAILED"
+        try: http("POST", f"{APP}/zakazky/{z2}/stop", json={"by": "harness-human", "reason": "F24 hotovo – úklid"}, timeout=120)
+        except Exception: pass
+    d2["ledger_tail"] = [{"ts": time.strftime("%H:%M:%S", time.gmtime(float(e.get("ts") or 0))), "k": K(e), "role": e.get("role"), "by": e.get("by"), "result": e.get("result"), "phase": e.get("phase")} for e in L(z2)[-16:]]
+    rep.add("F24", "Nález 24 (scénář 6): zakázka v běhu Vývojáře → POST /_admin/pause-running (co volá cluster.yml stop před az aks stop) → zakázka pozastavena jako Stopem (SUSPENDED, pod role ukončen s checkpointem, ledger CLUSTER_STOP) → Resume → Vývojář běží znovu (ROLE_STOPPED rerun_after_resume, nový pod), instance není FAILED", "PASS" if ok2 else "FAIL", d2)
+
+
 def s6_flow(a, rep, http, led, APP, KC, dsn, kj, shots, zid=None):
     """Eval scénář 6 (ostrý běh, platí se): zakázka tenanta demo z GUI jako člověk `demo` (flag live, rozpočet 8 USD, K1–K6 „ne“) → dialog Account
     s připravenými odpověďmi → H1 → ADR + plán úkolů → H2 → Vývojář/Reviewer per úkol → PR do soukromého repa tenanta → H4 → merge → H5 →
@@ -3439,7 +3524,7 @@ def step_live(a, rep, env):
     return step_p2_1(a, rep, env, images=True, identity=True, egress=True, gui=True, live=True)
 
 
-def step_p2_1(a, rep, env, images=False, registry=False, identity=False, egress=False, finops=False, gui=False, tenant=False, gov=False, klas=False, o3=False, e3=False, e4=False, e1=False, e2=False, e6=False, e7=False, e8=False, e9=False, e10=False, e11=False, e12=False, e13=False, m1=False, l1=False, live=False, l2=False, n1=False, n2=False, q1=False, r1=False, r2=False, r3=False, n3=False, v2=False, n4=False, s6=False):
+def step_p2_1(a, rep, env, images=False, registry=False, identity=False, egress=False, finops=False, gui=False, tenant=False, gov=False, klas=False, o3=False, e3=False, e4=False, e1=False, e2=False, e6=False, e7=False, e8=False, e9=False, e10=False, e11=False, e12=False, e13=False, m1=False, l1=False, live=False, l2=False, n1=False, n2=False, q1=False, r1=False, r2=False, r3=False, n3=False, v2=False, n4=False, s6=False, fix6=False):
     """P2-1 na AKS (nahrazuje p1-6): konfigurace gateway a rolegen build z Gitu přes Flux (infra/k8s/rolegen), klíče role × zakázka vydává aplikace;
     harness dodává jen tajemství. Checky P21a–h = P16a–h + ověření původu konfigurace a vydaných klíčů.
     gui (P3-1, U-1): zakázka se místo GitHub HITL řídí z GUI v prohlížeči (Playwright, gui_checks.py) – přihlášení Keycloak, založení, schválení
@@ -3750,7 +3835,7 @@ def step_p2_1(a, rep, env, images=False, registry=False, identity=False, egress=
             if e7: e7_rotation(a, rep, kj, http, APP)   # P3-6 E7c: rotace certifikátů bez restartu
         else:
             http("POST", f"{APP}/zakazky", json={"id": zid, "poptavka": f"Přidej do repa platformy soubor zakazky/{zid}/NOTES.md s poznámkou, že zakázka proběhla v AKS s konfigurací rolí z Gitu.", "hitl_timeout_s": 7200, "klasifikace": KLAS_NO}, timeout=15)
-            issue = pub(zid, "issue"); assert issue, f"issue nebylo publikováno; ledger: {[(e['kind'], e.get('role'), e.get('error') or e.get('phase')) for e in led() if e.get('zakazka') == zid][-8:]}"
+            issue = pub(zid, "issue"); assert issue, f"issue nebylo publikováno; ledger: {[(e['kind'], e.get('event') or e.get('role'), e.get('error') or e.get('phase') or e.get('bod')) for e in led() if e.get('zakazka') == zid][-8:]}"
             gh_post(f"/issues/{issue['number']}/comments", {"body": "/schvaluji"}, "stranger")
             time.sleep(5); adr_early = hash_of(zid, "adr://")
             gh_post(f"/issues/{issue['number']}/comments", {"body": "/schvaluji – zadání odpovídá"}, "adam")
@@ -3865,6 +3950,7 @@ def step_p2_1(a, rep, env, images=False, registry=False, identity=False, egress=
         if n4: n4_flow(a, rep, http, led, APP, GHS, dsn, zid[:-2])   # P4-12: repozitář per tenant (N5a–c) + nasazení po H5 (N4a–c) nad mock GitHubem
         if l1: l1_flow(a, rep, http, led, APP, KC, kj, zid[:-2], LOGS / "gui-shots", l2=l2)   # P4-2 L1: zapojení ostrého běhu bez tajemství (živé API 401, GitHub 401, flag live viditelně); P4-3 L2: bez catch-all mocku, GC klíčů + reissue
         if live: live_flow(a, rep, http, led, APP, KC, dsn, kj, zid[:-2], LOGS / "gui-shots")   # P4-2 ostrý běh: živý model + skutečný GitHub (jen p4-2-live, platí se)
+        if fix6: fix6_flow(a, rep, http, led, APP)   # ověření oprav nálezů 24 a 26 ze scénáře 6 (mock model, interní API – zdarma)
         if s6: s6_flow(a, rep, http, led, APP, KC, dsn, kj, LOGS / "gui-shots", zid=a.s6_zakazka or None)   # eval scénář 6: ostrý běh zakázky tenanta demo s nasazením do Azure (jen --step s6, platí se)
         if e11: e11b_check(a, rep, ca_file, t_bao0)   # P3-6 E11b: spany gateway i paměti přes TLS – až po LLM provozu rolí
         rep.add("P21b2", "Klíče gateway role × zakázka vydala aplikace při prvním běhu role (ne harness): hash + rozpočty z rolegen šablony do ConfigMapy agentgateway-keys (sidecar config-merge → hot reload), hodnoty do Secretu zakazka-keys-<id>; rozpočty Block 24h == knowledge/organization/roles/*.yaml; gateway klíč přijala (sonda 401 → 200)", "PASS" if issued and issued.get("probe_status") == 200 and set(ROLE_CLIENTS) <= set(issued.get("roles", [])) and len(mine) >= 4 and all(got_block.get(r) == want_block.get(r) for r in ROLE_CLIENTS) and (sec_keys or issued.get("keys_source") == "openbao") else "FAIL", {"issued": {k: issued.get(k) for k in ("roles", "propagation_s", "probe_status", "total_s", "hashes")} if issued else None, "keys_in_configmap_for_zakazka": len(mine), "budgets_block_24h": {"cluster": got_block, "roles_yaml": want_block}, "secret": sec_keys or None})
@@ -4133,7 +4219,7 @@ def rotate_cli(a):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--step", choices=["p1-2", "p1-3", "p1-4", "p1-5", "p1-6", "p2-1", "p2-2", "p2-5", "p2-3", "p2-4", "p2-6", "p3-1", "p3-2", "p3-3", "p3-4", "p3-5", "p3-6", "p4-1", "p4-2", "p4-3", "p4-4", "p4-5", "p4-6", "p4-7", "p4-8", "p4-9", "p4-10", "p4-11", "p4-12", "p4-2-live", "s6"], default="p1-2")
+    ap.add_argument("--step", choices=["p1-2", "p1-3", "p1-4", "p1-5", "p1-6", "p2-1", "p2-2", "p2-5", "p2-3", "p2-4", "p2-6", "p3-1", "p3-2", "p3-3", "p3-4", "p3-5", "p3-6", "p4-1", "p4-2", "p4-3", "p4-4", "p4-5", "p4-6", "p4-7", "p4-8", "p4-9", "p4-10", "p4-11", "p4-12", "p4-2-live", "s6", "s6-fix"], default="p1-2")
     ap.add_argument("--model", default="claude-haiku-4-5")
     ap.add_argument("--s6-zakazka", default="", help="eval scénář 6: pokračovat existující zakázkou (Pozastaveno → Obnovit běh z GUI, dokončit HITL), ne zakládat novou")
     ap.add_argument("--dapr-bin-dir", default=os.getenv("DAPR_BIN_DIR", ""), help="p1-3: O-2 identity potřebuje lokální Dapr (placement, scheduler, daprd)")
@@ -4156,7 +4242,7 @@ def main():
         assert a.kubectl, "chybí KUBECTL"
         for d in (RESULTS, LOGS): d.mkdir(parents=True, exist_ok=True)
         sys.exit(rotate_cli(a))
-    if not a.kubectl or (a.step not in ("p1-6", "p2-1", "p2-2", "p2-5", "p2-3", "p2-4", "p2-6", "p3-1", "p3-2", "p3-3", "p3-4", "p3-5", "p3-6", "p4-1", "p4-2", "p4-3", "p4-4", "p4-5", "p4-6", "p4-7", "p4-8", "p4-9", "p4-10", "p4-11", "p4-12", "p4-2-live", "s6") and not (a.opa_bin and a.agentgateway_bin)):
+    if not a.kubectl or (a.step not in ("p1-6", "p2-1", "p2-2", "p2-5", "p2-3", "p2-4", "p2-6", "p3-1", "p3-2", "p3-3", "p3-4", "p3-5", "p3-6", "p4-1", "p4-2", "p4-3", "p4-4", "p4-5", "p4-6", "p4-7", "p4-8", "p4-9", "p4-10", "p4-11", "p4-12", "p4-2-live", "s6", "s6-fix") and not (a.opa_bin and a.agentgateway_bin)):
         print("chybí KUBECTL, OPA_BIN nebo AGENTGATEWAY_BIN"); sys.exit(2)
     for d in (RESULTS, LOGS): d.mkdir(parents=True, exist_ok=True)
     env = {k: v for k, v in os.environ.items() if k.lower() not in ("anthropic_base_url",)}
@@ -4185,6 +4271,7 @@ def main():
      "p4-11": lambda a, rep, env: step_p2_1(a, rep, env, images=True, identity=True, egress=True, gui=True, tenant=True, gov=True, klas=True, o3=True, e3=True, e4=True, e1=True, e2=True, e6=True, e7=True, e8=True, e9=True, e10=True, e11=True, e12=True, e13=True, m1=True, l1=True, l2=True, n1=True, n2=True, q1=True, r1=True, r2=True, r3=True, n3=True, v2=True),   # P4-11: p4-10 + V2a–c (úkoly z plánu ADR, smyčka review)
      "p4-12": lambda a, rep, env: step_p2_1(a, rep, env, images=True, identity=True, egress=True, gui=True, tenant=True, gov=True, klas=True, o3=True, e3=True, e4=True, e1=True, e2=True, e6=True, e7=True, e8=True, e9=True, e10=True, e11=True, e12=True, e13=True, m1=True, l1=True, l2=True, n1=True, n2=True, q1=True, r1=True, r2=True, r3=True, n3=True, v2=True, n4=True),   # P4-12: p4-11 + N5a–c (repozitář per tenant) + N4a–c (nasazení po H5, mock GitHub Actions)
      "p4-2-live": lambda a, rep, env: step_live(a, rep, env),
+     "s6-fix": lambda a, rep, env: step_p2_1(a, rep, env, images=True, identity=True, egress=True, gui=True, fix6=True),   # gui=True: jen GUI větev P2-1 odpovídá na dialog Accountu (mock se v 1. kole ptá)
      "s6": lambda a, rep, env: step_p2_1(a, rep, env, images=True, identity=True, egress=True, gui=True, s6=True)}[a.step](a, rep, env)   # s6: eval scénář 6 – ostrý běh zakázky tenanta demo s nasazením do Azure Container Apps (platí se, jen na pokyn)   # p4-2-live: ostrý běh (živý model + skutečný GitHub) – jen na vyžádání, platí se   # p3-1: GUI řídí zakázku; registry/finops checky (P25/P26) jsou v p2-6   # p1-6 = alias (od P2-1 je konfigurace z Gitu)
     out = RESULTS / f"{a.step}-{time.strftime('%Y%m%d-%H%M%S')}.json"
     out.write_text(json.dumps({"meta": {"started": time.strftime("%Y-%m-%dT%H:%M:%S"), "step": a.step, "context": a.context, "kind": sh([a.kind, "version"]).stdout.strip() if a.kind else None, "images": IMAGES}, "checks": rep.checks}, ensure_ascii=False, indent=1))
